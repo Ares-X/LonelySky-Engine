@@ -2,6 +2,8 @@ import {rotationFrame3,frameToWorld3} from './frame.js';
 import {CELL_SIZE, decodeCell, encodeCell, wrapCell} from './coordinates.js';
 import {randomFromSeed} from './random.js';
 import {cosmicStructureContext} from './cosmic-structures.js';
+import {createRingSurfaceLattice,ringSurfaceHash} from './ring-surface-lattice.js';
+import {createRingHabitat} from './ring-habitat.js';
 
 export const COSMIC_BODY_REVISION = 3;
 export const COSMIC_BODY_GRID_CELLS = 512;
@@ -10,6 +12,10 @@ export const COSMIC_BODY_RENDER_RANGE = 32000000;
 export const COSMIC_BODY_MAX_PLACEMENT_CLEARANCE = 840000;
 const PERIOD=32768/COSMIC_BODY_GRID_CELLS,WORLD_SIZE=32768*CELL_SIZE;
 const AXES=['x','y','z'],cache=new Map();
+// Detailed terrain is much larger than an empty candidate. Bound retained
+// geometry independently of the existing address count (32 full landscapes).
+const MAX_CACHED_TERRAIN_FACES=32*32*1280;
+let cachedTerrainFaces=0;
 const wrap=(n,size)=>((n+size/2)%size+size)%size-size/2;
 const freeze=value=>{if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;};
 // This admission stream is a published layout once V3 ships. New families
@@ -54,13 +60,14 @@ export function cosmicRingParts({radius,halfWidth,thickness,phase,broken}){
     const reach=7+1.5*Math.sin(index*2.399+phase*1.7);
     const fromBreak=Math.abs(Math.atan2(Math.sin(center-phase),Math.cos(center-phase)));
     if(broken&&fromBreak<=structuralGap+halfAngle)continue;
-    parts.push({type:'annular-sector-slab',innerRadius:radius+t*.8,outerRadius:radius+t*reach,
+    const supportDepth=radius*(.035+(reach-5.5)*.005);
+    parts.push({type:'annular-sector-slab',innerRadius:radius+t*.8,outerRadius:radius+Math.max(t*3.6,supportDepth),
       minY:-w*1.015,maxY:w*1.015,gapCenter:center+Math.PI,gapHalfAngle:Math.PI-halfAngle});
   }
   // A smaller raised cabinet on each admitted support supplies close-range
   // edges and occlusion without replacing its geometry with painted panels.
   const supportEnd=parts.length;
-  const cabinetHalfHeight=Math.min(500,w*.2),cabinetDepth=Math.min(60,radius*.001);
+  const cabinetHalfHeight=Math.min(500,w*.2),cabinetDepth=Math.min(128,radius*.002);
   for(let index=10;index<supportEnd;index++){
     const support=parts[index],cabinetHalfAngle=Math.min(210/radius,(Math.PI-support.gapHalfAngle)*.4);
     parts.push({type:'annular-sector-slab',innerRadius:support.outerRadius-t*.05,
@@ -68,10 +75,24 @@ export function cosmicRingParts({radius,halfWidth,thickness,phase,broken}){
       minY:-w*.5-cabinetHalfHeight,maxY:-w*.5+cabinetHalfHeight,
       gapCenter:support.gapCenter,gapHalfAngle:Math.PI-cabinetHalfAngle});
   }
-  // The main spine projects beyond the secondary rails; wider supports bridge
-  // its ends and leave recessed exterior faces visible between them.
-  parts.push({type:'annular-sector-slab',innerRadius:radius+t*2.1,outerRadius:radius+t*6,
+  // Continuous shoulder decks join the original flanges to the deep supports.
+  // Between decks, supports and spine, the recessed bays remain empty space.
+  for(const side of [-1,1])parts.push({type:'annular-sector-slab',
+    innerRadius:radius+t*1.2,outerRadius:radius+Math.max(radius*.04,t*1.35),
+    minY:side<0?-w:w*.88,maxY:side<0?-w*.88:w,
+    gapCenter:phase,gapHalfAngle:structuralGap});
+  // The spine sits below the shoulder edges; finite supports project beyond
+  // both. Proportional overlaps also admit the public constructor's thick rings.
+  parts.push({type:'annular-sector-slab',innerRadius:radius+t*2.1,outerRadius:radius+Math.max(radius*.025,t*2.2),
     minY:-w*.16,maxY:w*.16,gapCenter:phase,gapHalfAngle:structuralGap});
+  // Raised hull plates remain implicit: one bounded cell recipe is queried by
+  // both analytic rendering and continuous collisions. They cover the core's
+  // exterior, its spine and finite-width supports, never the open interior.
+  for(let index=0;index<parts.length;index++)if(index<3||(index>=10&&index<supportEnd)||index===parts.length-1){
+    parts[index].surfaceLattice=createRingSurfaceLattice(parts[index],{
+      seed:ringSurfaceHash(Math.floor(phase*1000000),index,0)&0xffffff,depth:Math.min(80,radius*.00125),tiered:true,
+    });
+  }
   return freeze(parts);
 }
 
@@ -79,7 +100,7 @@ export function cosmicRingParts({radius,halfWidth,thickness,phase,broken}){
 export function describeCosmicBody(coordinate,seed='lonelysky'){
   if(typeof seed!=='string'||!AXES.every(axis=>Number.isSafeInteger(coordinate?.[axis])))throw new TypeError('Invalid cosmic body address');
   const cx=wrap(coordinate.x,PERIOD),cy=wrap(coordinate.y,PERIOD),cz=wrap(coordinate.z,PERIOD),key=`${seed}:cosmic-body-v3:${cx},${cy},${cz}`;
-  if(cache.has(key))return cache.get(key);
+  if(cache.has(key))return cache.get(key).descriptor;
   const cell=[cx,cy,cz];
   const random=randomFromSeed(key),offset=AXES.map(()=>(random()-.5)*COSMIC_BODY_GRID_SIZE*.06);
   let descriptor=null;
@@ -101,11 +122,13 @@ export function describeCosmicBody(coordinate,seed='lonelysky'){
       const young=theme==='blue-nursery';
       const tint=kind==='stellar-giant'?(young?[.65,.8,1]:[1,.76,.48]):kind==='dark-world'?[.23,.28,.34]:[.68,.62,.49];
       const shape=kind==='ring'?{type:'compound',parts:cosmicRingParts({radius,halfWidth,thickness,phase,broken})}:{type:'sphere',radius};
-      const boundsRadius=kind==='ring'?Math.max(...shape.parts.map(p=>Math.hypot(p.outerRadius,Math.max(Math.abs(p.minY),Math.abs(p.maxY))))):radius;
+      const habitat=kind==='ring'?createRingHabitat({radius,halfWidth,thickness,phase,broken,parts:shape.parts,theme,seed:key}):null;
+      if(habitat)shape.terrainGroups=habitat.terrainGroups;
+      const boundsRadius=kind==='ring'?Math.max(...shape.parts.map(p=>Math.hypot(p.surfaceLattice?.outerRadius??p.outerRadius,Math.max(Math.abs(p.minY),Math.abs(p.maxY))))):radius;
       const prominences=kind==='stellar-giant'?Array.from({length:3},(_,i)=>{const angle=phase+i*Math.PI*2/3;return {axis:unit([Math.sin(angle),Math.sin(angle*2+phase)*.14,Math.cos(angle)]),radii:[.04+.01*Math.sin(i+phase),.08+.025*Math.sin(i*3+phase)]};}):[];
       descriptor=freeze({id:`cosmic-body-v3:${cell}`,revision:COSMIC_BODY_REVISION,kind,theme,
         galaxyId:context?.id??context?.galaxyId??null,cell:Object.fromEntries(AXES.map((axis,i)=>[axis,cell[i]])),offset,frame,
-        radius,halfWidth,thickness,phase,broken,shape,boundsRadius,prominences,tint,
+        radius,halfWidth,thickness,phase,broken,shape,boundsRadius,prominences,tint,habitat:habitat?{climate:habitat.climate,ecology:habitat.ecology}:null,
         // Reserve room for the parent system, without turning that room into
         // a collision wall. Unrelated local suns cannot populate its low sky.
         placementClearance:radius*(kind==='ring'?.18:.7),
@@ -113,7 +136,13 @@ export function describeCosmicBody(coordinate,seed='lonelysky'){
         ringed:kind==='gas-giant'&&random()<.55});
     }
   }
-  cache.set(key,descriptor);if(cache.size>4096)cache.delete(cache.keys().next().value);
+  let terrainFaces=0;
+  if(descriptor?.shape.terrainGroups)for(const mesh of descriptor.shape.terrainGroups)terrainFaces+=mesh.faces.length;
+  cache.set(key,{descriptor,terrainFaces});cachedTerrainFaces+=terrainFaces;
+  while(cache.size>4096||cachedTerrainFaces>MAX_CACHED_TERRAIN_FACES){
+    const oldest=cache.keys().next().value;
+    cachedTerrainFaces-=cache.get(oldest).terrainFaces;cache.delete(oldest);
+  }
   return descriptor;
 }
 

@@ -1,10 +1,15 @@
 /** Distances and finite-feature continuous sweeps for static solid descriptors.
  * frame is an orthonormal world-to-local Matrix3 in Three.js column order.
+ * Compound parts are annular slabs and optional terrainGroups of closed triangle
+ * landscapes. Rendering and CCD consume the same local vertices/planes.
  */
+import {createMeshTerrainWorkspace,meshTerrainDistance,visitMeshTerrainSweepRoots} from './mesh-terrain.js';
+import {createRingSurfaceWorkspace,ringSurfaceDistance,visitRingSurfaceSweep} from './ring-surface-lattice.js';
 const capFeatures = {
   inner: ['inner-bottom', 'inner-top'], outer: ['outer-bottom', 'outer-top'],
   'gap-minus': ['gap-minus-bottom', 'gap-minus-top'], 'gap-plus': ['gap-plus-bottom', 'gap-plus-top'],
 };
+const MAX_LATTICE_SWEEP_CELLS=256,MAX_LATTICE_DISTANCE_CELLS=512;
 const angleDelta = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
 const makeDistance = () => ({ distance: 0, normal: [0, 0, 0], feature: '', part: -1 });
 function localPoint(solid, point, out) {
@@ -68,14 +73,23 @@ function slabDistance(part, x, y, z, out, scratch) {
     if (vertical > horizontal) {
       out.distance = vertical; nx = 0; ny = y - part.minY < part.maxY - y ? -1 : 1; nz = 0; feature = ny < 0 ? 'bottom' : 'top';
     } else {
-      out.distance = horizontal; nx = qx - x; ny = 0; nz = qz - z;
-      if (nx === 0 && nz === 0) {
-        if (feature === 'inner' || feature === 'outer') { const sign = feature === 'inner' ? -1 : 1; nx = sign * (r ? x / r : 1); nz = sign * (r ? z / r : 0); }
-        else { const a = part.gapCenter + (feature === 'gap-plus' ? gap : -gap); const sign = feature === 'gap-plus' ? -1 : 1; nx = -Math.sin(a) * sign; nz = Math.cos(a) * sign; }
+      out.distance = horizontal; ny = 0;
+      if (feature === 'inner' || feature === 'outer') {
+        // A cylinder has an analytic normal even when its signed distance is
+        // within rounding error of zero. Subtracting two surface coordinates
+        // first would normalize cancellation noise at a radius-zero sweep.
+        const sign = feature === 'inner' ? -1 : 1; nx = sign * (r ? x / r : 1); nz = sign * (r ? z / r : 0);
+      }else{
+        nx=qx-x;nz=qz-z;
+        if(nx===0&&nz===0){const a=part.gapCenter+(feature==='gap-plus'?gap:-gap),sign=feature==='gap-plus'?-1:1;nx=-Math.sin(a)*sign;nz=Math.cos(a)*sign;}
       }
     }
   } else {
-    nx = horizontal > 0 ? x - qx : 0; ny = vertical > 0 ? y - qy : 0; nz = horizontal > 0 ? z - qz : 0;
+    ny=vertical>0?y-qy:0;
+    if(horizontal>0&&(feature==='inner'||feature==='outer')){
+      const radialSign=feature==='inner'?-1:1;
+      nx=radialSign*(r?x/r:1)*horizontal;nz=radialSign*(r?z/r:0)*horizontal;
+    }else{nx=horizontal>0?x-qx:0;nz=horizontal>0?z-qz:0;}
     out.distance = Math.hypot(nx, ny, nz);
     if (vertical > 0) feature = horizontal > 0 ? capFeatures[feature][y < part.minY ? 0 : 1] : (y < part.minY ? 'bottom' : 'top');
   }
@@ -84,6 +98,8 @@ function slabDistance(part, x, y, z, out, scratch) {
 }
 export function createSolidWorkspace() {
   return { point: [0, 0, 0], start: [0, 0, 0], end: [0, 0, 0], probe: [0, 0, 0], scratch: [0, 0],
+    lattice: createRingSurfaceWorkspace({maxCells:MAX_LATTICE_DISTANCE_CELLS}), latticeCells:0,
+    terrain:createMeshTerrainWorkspace(),
     distance: makeDistance(), partDistance: makeDistance(), roots: Array.from({ length: 5 }, () => new Float64Array(16)), rootCounts: new Uint8Array(5),
     coefficients: Array.from({ length: 5 }, () => new Float64Array(5)), candidates: new Float64Array(1024), candidateCount: 0, evaluations: 0, maxIterations: 32768,
     result: { status: 'clear', fraction: 1, safeFraction: 1, normal: [0, 0, 0], feature: '', part: -1 } };
@@ -107,6 +123,23 @@ export function solidDistance(solid, point, out = makeDistance(), workspace = cr
       slabDistance(shape.parts[i], p[0], p[1], p[2], d, workspace.scratch);
       if (d.distance < out.distance) {
         out.distance = d.distance; out.normal[0] = d.normal[0]; out.normal[1] = d.normal[1]; out.normal[2] = d.normal[2]; out.feature = d.feature; out.part = i;
+      }
+    }
+    for (let i = 0; i < shape.parts.length; i++) {
+      const lattice=shape.parts[i].surfaceLattice;
+      if(!lattice)continue;
+      const previous=out.distance;
+      if(!ringSurfaceDistance(lattice,p[0],p[1],p[2],out,workspace.lattice,slabDistance))throw new RangeError(workspace.lattice.reason);
+      if(out.distance<previous)out.part=i;
+    }
+    if(shape.terrainGroups)for(let i=0;i<shape.terrainGroups.length;i++){
+      const mesh=shape.terrainGroups[i],c=mesh.center;
+      if(Math.hypot(p[0]-c[0],p[1]-c[1],p[2]-c[2])-mesh.radius>=out.distance)continue;
+      const d=workspace.partDistance;
+      if(meshTerrainDistance(mesh,p[0],p[1],p[2],d,workspace.terrain)===false)throw new RangeError(workspace.terrain.reason);
+      if(d.distance<out.distance){
+        out.distance=d.distance;out.normal[0]=d.normal[0];out.normal[1]=d.normal[1];out.normal[2]=d.normal[2];
+        out.feature=d.feature;out.part=shape.parts.length+i;
       }
     }
   }
@@ -175,6 +208,15 @@ function addPolynomial(w, c0, c1, c2, c3 = 0, c4 = 0) {
 function pointRoots(w, x, y, z, dx, dy, dz, radius) {
   addPolynomial(w, x * x + y * y + z * z - radius * radius, 2 * (x * dx + y * dy + z * dz), dx * dx + dy * dy + dz * dz);
 }
+function terrainBoundsIntersect(group, p, d, radius) {
+  const center = group.center, x = p[0] - center[0], y = p[1] - center[1], z = p[2] - center[2];
+  const squared = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+  const t = squared ? Math.max(0, Math.min(1, -(x * d[0] + y * d[1] + z * d[2]) / squared)) : 0;
+  // A long chord's closest-point subtraction can lose a few ulps. Expand
+  // only this coarse rejection by its arithmetic scale, not the solid.
+  const rounding = 32 * Number.EPSILON * Math.max(1, Math.hypot(x, y, z), Math.sqrt(squared));
+  return Math.hypot(x + d[0] * t, y + d[1] * t, z + d[2] * t) <= group.radius + radius + rounding;
+}
 function circleRoots(w, x, y, z, dx, dy, dz, radius, shipRadius) {
   const a = dx * dx + dy * dy + dz * dz, b = 2 * (x * dx + y * dy + z * dz);
   const c = (x * x + z * z - radius * radius) + y * y - shipRadius * shipRadius;
@@ -234,6 +276,16 @@ function slabRoots(w, part, p, d, radius) {
     }
   }
 }
+function latticeRoots(part,p,d,radius,w){
+  if(++w.latticeCells>MAX_LATTICE_SWEEP_CELLS)return false;
+  slabRoots(w,part,p,d,radius);
+  return true;
+}
+function terrainRoot(t,w){
+  if(++w.evaluations>w.maxIterations)throw ROOT_LIMIT;
+  w.candidates[w.candidateCount++]=t;
+  return true;
+}
 /** Exact boundary-feature roots, then Euclidean-distance/entering validation.
  * The quartics are ray/torus intersections at circular slab lips; quadratics
  * cover straight edges and vertices. No radius/gap enlargement replaces them.
@@ -245,7 +297,13 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
   const w = workspace ?? createSolidWorkspace(), result = out ?? w.result;
   result.status = 'clear'; result.fraction = 1; result.safeFraction = 1; result.feature = ''; result.part = -1; result.reason = undefined;
   w.evaluations = 0; w.maxIterations = maxIterations; w.candidateCount = 1; w.candidates[0] = 0;
-  const capacity = (solid.shape.type === 'sphere' ? 1 : solid.shape.parts.length) * 128 + 1;
+  let hasLattice=false;
+  if(solid.shape.type==='compound')for(const part of solid.shape.parts)if(part.surfaceLattice){hasLattice=true;break;}
+  // Every emitted terrain candidate consumes the global evaluation budget.
+  // Its bound avoids rescanning all mesh faces or reserving an entire world's
+  // roots in the hot path. Slab/lattice linear roots retain their own bound.
+  const hasTerrain=solid.shape.type==='compound'&&solid.shape.terrainGroups?.length>0;
+  const capacity=((solid.shape.type==='sphere'?1:solid.shape.parts.length)+(hasLattice?MAX_LATTICE_SWEEP_CELLS:0))*128+(hasTerrain?maxIterations:0)+1;
   if (capacity > w.candidates.length) w.candidates = new Float64Array(capacity);
   localPoint(solid, start, w.start); localPoint(solid, end, w.end);
   const p = w.start, d = w.end;
@@ -267,7 +325,19 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
   }
   try {
     if (solid.shape.type === 'sphere') pointRoots(w, p[0], p[1], p[2], d[0], d[1], d[2], radius + solid.shape.radius);
-    else for (const part of solid.shape.parts) slabRoots(w, part, p, d, radius);
+    else {
+      for (const part of solid.shape.parts) slabRoots(w, part, p, d, radius);
+      w.latticeCells=0;
+      for(const part of solid.shape.parts)if(part.surfaceLattice&&!visitRingSurfaceSweep(part.surfaceLattice,p,d,radius,w.lattice,latticeRoots,w)){
+        result.status='failed';result.reason=w.lattice.reason;result.fraction=0;result.safeFraction=0;return result;
+      }
+      if(solid.shape.terrainGroups)for(const mesh of solid.shape.terrainGroups){
+        if(!terrainBoundsIntersect(mesh,p,d,radius))continue;
+        if(!visitMeshTerrainSweepRoots(mesh,p,d,radius,w.terrain,terrainRoot,w)){
+          result.status='failed';result.reason=w.terrain.reason;result.fraction=0;result.safeFraction=0;return result;
+        }
+      }
+    }
   } catch (error) {
     if (error !== ROOT_LIMIT) throw error;
     result.status = 'failed'; result.reason = 'solid-root-budget'; result.fraction = 0; result.safeFraction = 0; return result;

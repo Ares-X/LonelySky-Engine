@@ -1,5 +1,11 @@
+import {RING_HABITAT_ECOLOGY} from '../ring-habitat.js';
 import * as THREE from 'three';
 import {COSMIC_SPHERE_SURFACE_GLSL} from './cosmic-sphere-surface.js';
+import {RING_ENGINEERING_MATERIAL_GLSL} from './ring-engineering-material.js';
+import {RING_HABITAT_SURFACE_GLSL} from './ring-habitat-surface.js';
+import {RING_HABITAT_AIR_GLSL} from './ring-habitat-atmosphere.js';
+import {RING_HABITAT_GEOMETRY_GLSL,createRingHabitatGeometryTexture,createEmptyRingHabitatGeometryTexture,setRingHabitatGeometry} from './ring-habitat-geometry.js';
+import {RING_SURFACE_LATTICE_GLSL} from '../ring-surface-lattice.js';
 
 const RING_SECTION_CAPACITY = 64;
 
@@ -8,13 +14,14 @@ const BODY_KINDS = Object.freeze({ ring: 1, 'gas-giant': 2, 'dark-world': 3, 'st
 // Every length in the shader is divided by the descriptor radius. The solid
 // catalogue, rather than a second rendering model, owns all slab dimensions.
 export const COSMIC_BODY_INTERSECTIONS_GLSL = /* glsl */`
-uniform int uBodyKind,uSectionCount;
-uniform float uBodyRadius,uSphereRadius,uPhase,uRayMinimum,uVisibility;
-uniform vec3 uBodyCenter,uLight,uTint;
+uniform int uBodyKind,uSectionCount,uHabitatClimate;
+uniform float uBodyRadius,uSphereRadius,uPhase,uRayMinimum,uVisibility,uPixelAngle;
+uniform vec3 uBodyCenter,uLight,uTint,uHabitatEcology;
 uniform mat3 uBodyFrame;
 uniform vec4 uSections[${RING_SECTION_CAPACITY}];
 uniform vec2 uGaps[${RING_SECTION_CAPACITY}];
 uniform vec4 uSectionSupports[${RING_SECTION_CAPACITY}];
+uniform highp sampler2D uRingLattices;
 uniform bool uRinged;
 uniform vec3 uPlasmaAxes[3];
 uniform vec2 uPlasmaRadii[3];
@@ -58,8 +65,12 @@ bool sectionCast(vec3 origin,vec3 ray,vec4 bounds,vec2 gap,float minimum,out vec
   }
   return nearest<1.e24;
 }
+${RING_SURFACE_LATTICE_GLSL}
+${RING_HABITAT_GEOMETRY_GLSL}
+bool ringGeometryOverflow=false,ringTerrainHit=false;
+vec3 ringTerrainMaterialNormal=vec3(0.);
 bool ringCast(vec3 origin,vec3 ray,float minimum,out vec3 point,out vec3 normal,out float nearest){
-  nearest=1.e25;point=vec3(0.);normal=vec3(0.);
+  ringTerrainHit=false;nearest=1.e25;point=vec3(0.);normal=vec3(0.);
   for(int part=0;part<${RING_SECTION_CAPACITY};part++){
     if(part>=uSectionCount)break;
     // A short buttress occupies a small part of the full ring. Its catalogue
@@ -72,7 +83,22 @@ bool ringCast(vec3 origin,vec3 ray,float minimum,out vec3 point,out vec3 normal,
     if(disc<0.||-along+sqrt(max(disc,0.))<=minimum)continue;
     vec3 p,n;float t;
     if(sectionCast(origin,ray,uSections[part],uGaps[part],minimum,p,n,t)&&t<nearest){nearest=t;point=p;normal=n;}
+    vec4 lattice=texelFetch(uRingLattices,ivec2(part,0),0);
+    if(lattice.x>0.){
+      int packed=int(lattice.x),columns=packed/128,rows=packed-columns*128;
+      int admitted=int(lattice.z),first=admitted/4096,last=admitted-first*4096;
+      vec4 shell=vec4(uSections[part].y,uSections[part].y+lattice.w,uSections[part].zw);
+      bool overflow,tiered=lattice.y<0.;
+      uint seed=uint(tiered?-lattice.y-1.:lattice.y);
+      if(ringLatticeCast(origin,ray,shell,uGaps[part],ivec2(columns,rows),seed,ivec2(first,last),tiered,minimum,nearest,p,n,t,overflow)&&t<nearest){nearest=t;point=p;normal=n;}
+      if(overflow){ringGeometryOverflow=true;nearest=max(minimum+1.e-6,min(nearest,1.));point=origin+ray*nearest;normal=-ray;return true;}
+    }
   }
+  vec3 terrainPoint,terrainNormal;float terrainDistance;
+  if(habitatTerrainCast(origin,ray,minimum,nearest,terrainPoint,terrainNormal,terrainDistance)){
+    nearest=terrainDistance;point=terrainPoint;normal=terrainNormal;ringTerrainHit=true;ringTerrainMaterialNormal=habitatTerrainShadingNormal;
+  }
+  if(habitatTerrainOverflow>.5){ringGeometryOverflow=true;nearest=max(minimum+1.e-6,min(nearest,1.));point=origin+ray*nearest;normal=-ray;return true;}
   return nearest<1.e24;
 }
 bool bodyCast(vec3 origin,vec3 ray,float minimum,out vec3 point,out vec3 normal,out float distance){
@@ -124,10 +150,7 @@ float plasmaCast(vec3 origin,vec3 ray,out float nearest){
 }
 `;
 
-export const COSMIC_BODY_SURFACE_GLSL = /* glsl */`
-uniform sampler2D uSurface,uClouds,uStellar;
-uniform bool uHasSurface,uHasClouds,uHasStellar;
-uniform float uPixelAngle;
+export const COSMIC_BODY_NOISE_GLSL = /* glsl */`
 float bodyHash(vec3 p){p=fract(p*.1031);p+=dot(p,p.yzx+33.33);return fract((p.x+p.y)*p.z);}
 float bodyNoise(vec3 p){
   vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
@@ -135,6 +158,12 @@ float bodyNoise(vec3 p){
     mix(mix(bodyHash(i+vec3(0,0,1)),bodyHash(i+vec3(1,0,1)),f.x),mix(bodyHash(i+vec3(0,1,1)),bodyHash(i+vec3(1,1,1)),f.x),f.y),f.z);
 }
 float filteredBodyNoise(vec3 p,float footprint){return mix(bodyNoise(p),.5,smoothstep(.3,1.1,footprint));}
+`;
+
+export const COSMIC_BODY_SURFACE_GLSL = /* glsl */`
+uniform sampler2D uSurface,uClouds,uStellar;
+uniform bool uHasSurface,uHasClouds,uHasStellar;
+${COSMIC_BODY_NOISE_GLSL}
 float plateSeam(float p,float footprint){
   float edge=min(fract(p),1.-fract(p));
   return mix(1.-smoothstep(.003,.014+footprint,edge),.018,smoothstep(.12,.6,footprint));
@@ -189,145 +218,35 @@ float ringDirectLight(vec3 point,vec3 geometricNormal,vec3 materialNormal){
   }
   return diffuse;
 }
+${RING_HABITAT_AIR_GLSL}
+${RING_ENGINEERING_MATERIAL_GLSL}
+${RING_HABITAT_SURFACE_GLSL}
 vec3 ringSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance){
-  float radius=length(point.xz),angle=atan(point.z,point.x),pixel=distance*uPixelAngle;
-  vec3 radial=vec3(point.x/radius,0.,point.z/radius),tangent=vec3(-radial.z,0.,radial.x);
-  float inner=step(.5,-dot(geometricNormal,radial));
-  float pixelMetres=pixel*uBodyRadius;
-  // Surface derivatives include the stretched footprint of a grazing view.
-  // This is material filtering only; the analytic solid still owns every hit.
-  float terrainFootprint=max(pixelMetres,max(length(dFdx(point)),length(dFdy(point)))*uBodyRadius);
-  vec3 halfVector=uLight-ray;float halfSquared=dot(halfVector,halfVector);
-  if(inner>.5){
-    // The circular embedding is continuous at longitude +/-pi. Every scale is
-    // in world units, with no camera-relative terrain translation or UV zoom.
-    vec3 world=vec3(radial.x,point.y,radial.z)*uBodyRadius+uPhase*vec3(19013.,7301.,11027.);
-    vec4 continent=ringWorldField(world,68000.,terrainFootprint,false);
-    vec4 region=ringWorldField(world+vec3(17000.,31000.,11000.),23000.,terrainFootprint,false);
-    vec4 coastDetail=ringWorldField(world+vec3(4700.,1300.,3100.),7100.,terrainFootprint,false);
-    vec4 coast=continent*.61+region*.27+coastDetail*.12;
-    vec4 ridge=ringRockRidge(world+vec3(9000.,13000.,7000.),3100.,terrainFootprint);
-    vec4 crag=ringRockRidge(world+vec3(1300.,3700.,2300.),850.,terrainFootprint);
-    vec4 ledge=ringRockRidge(world+vec3(700.,1700.,3100.),170.,terrainFootprint);
-    vec4 stone=ringWorldField(world+vec3(11.,37.,53.),12.,terrainFootprint,false);
-    vec4 grit=ringWorldField(world+vec3(71.,17.,43.),.8,terrainFootprint,false);
-    // Reuse the resolved regional rock fields to notch a coast at hundreds of
-    // metres. No new high-frequency field can independently repaint a biome.
-    coast+=vec4((crag.x-.55)*.0024+(ledge.x-.55)*.0012,crag.yzw*.0024+ledge.yzw*.0012);
-    float elevation=coast.x,seaLevel=.47;
-    vec2 coastGradient=vec2(dot(coast.yzw,tangent)/radius,coast.z);
-    float coastSlope=length(coastGradient),shoreAA=max(.00004,coastSlope*terrainFootprint);
-    float land=smoothstep(seaLevel-shoreAA,seaLevel+shoreAA,elevation);
-    float inland=clamp((elevation-.486)/.13,0.,1.);
-    float mountain=inland*inland*(3.-2.*inland);
-    vec3 mountainGradient=coast.yzw*(6.*inland*(1.-inland)/.13);
-    float ridgeHeight=ridge.x*480.+crag.x*80.+ledge.x*12.;
-    vec3 heightGradient=coast.yzw*2600.*step(seaLevel,elevation)
-      +mountain*(ridge.yzw*480.+crag.yzw*80.+ledge.yzw*12.)+mountainGradient*ridgeHeight
-      +stone.yzw*1.9+grit.yzw*.075;
-    vec2 slope=vec2(dot(heightGradient,tangent)/radius,heightGradient.y);
-    vec3 landNormal=normalize(geometricNormal-tangent*slope.x-vec3(0.,slope.y,0.));
-    float steep=length(slope),rock=smoothstep(.1,.55,steep)*(.25+mountain*.75);
-    // Muted fertile lowlands, dry uplands, then exposed stone. Bright mineral
-    // faces are sparse and acquire their shape from the height-field normal.
-    vec3 soil=mix(vec3(.035,.064,.029),vec3(.14,.126,.077),smoothstep(.32,.72,region.x)*(.45+mountain*.55));
-    float weathering=.67+stone.x*.38+grit.x*.28-pow(1.-grit.x,4.)*.2;
-    soil*=(.88+coastDetail.x*.18)*weathering;
-    vec3 bedrock=mix(vec3(.105,.108,.098),vec3(.19,.175,.142),region.x);
-    // Thin mineral bedding follows the same height field. Unlike biome paint,
-    // its colour changes are small, resolved and subordinate to face lighting.
-    float visualHeight=max(0.,elevation-seaLevel)*2600.+mountain*ridgeHeight;
-    float bedding=(.5+.5*sin(visualHeight*.095+region.x*3.))
-      *(1.-smoothstep(.4,1.6,terrainFootprint*steep*.095));
-    bedrock*=weathering*(.86+bedding*.17);
-    soil=mix(soil,bedrock,rock);
-    float beachWidth=max(shoreAA,coastSlope*24.);
-    float beach=1.-smoothstep(shoreAA,shoreAA+beachWidth,abs(elevation-seaLevel));
-    soil=mix(soil,vec3(.19,.174,.129),beach*.65);
-    if(uHasSurface){
-      vec2 uv=vec2(angle*uBodyRadius,point.y*uBodyRadius)/6500.+uPhase;
-      float geological=dot(bodyMap(uSurface,uv),vec3(.2126,.7152,.0722));
-      soil*=1.+(geological-.35)*.2;
-    }
-    float shallow=smoothstep(seaLevel-max(.004,coastSlope*1800.),seaLevel,elevation);
-    vec3 sea=mix(vec3(.004,.016,.024),vec3(.014,.055,.063),shallow);
-    // Decimetre-height optical ripples are fixed in object/world coordinates.
-    // They supply a sea material normal, not a moving or collidable sea mesh.
-    vec3 waveA=vec3(.18,.12,.09),waveB=vec3(.57,-.31,.38);
-    vec3 waterGradient=waveA*cos(dot(world,waveA))*.3*(1.-smoothstep(.4,1.6,terrainFootprint*length(waveA)))
-      +waveB*cos(dot(world,waveB))*.05*(1.-smoothstep(.4,1.6,terrainFootprint*length(waveB)));
-    vec3 waterNormal=normalize(geometricNormal-tangent*dot(waterGradient,tangent)/radius-vec3(0.,waterGradient.y,0.));
-    vec3 normal=normalize(mix(waterNormal,landNormal,land));
-    float diffuse=ringDirectLight(point,geometricNormal,normal);
-    float valley=mountain*(1.-ridge.x),occlusion=1.-valley*.26;
-    vec3 landColor=soil*(.075*occlusion+diffuse*1.22);
-    float facing=clamp(dot(waterNormal,-ray),0.,1.),fresnel=.02+.98*pow(1.-facing,5.);
-    vec3 seaColor=sea*(.055+diffuse*.38)+vec3(.064,.105,.125)*fresnel*.23;
-    if(halfSquared>1.e-12){
-      vec3 halfDirection=halfVector*inversesqrt(halfSquared);
-      float waterGlint=pow(max(dot(waterNormal,halfDirection),0.),180.);
-      seaColor+=vec3(.72,.8,.83)*waterGlint*diffuse*(.08+fresnel*.5);
-      landColor+=bedrock*pow(max(dot(landNormal,halfDirection),0.),38.)*diffuse*rock*.12;
-    }
-    vec3 color=mix(seaColor,landColor,land);
-    float air=(1.-exp(-distance*.6))*.18;
-    return mix(color,vec3(.063,.095,.12)*(.35+diffuse*.65),air);
-  }
-  // Steel plate dimensions are world lengths. Close seams and roughness fade
-  // to their area average as their spacing becomes smaller than a pixel.
-  vec2 metres=vec2(angle*uBodyRadius,point.y*uBodyRadius);
-  float radialFace=abs(dot(geometricNormal,radial));
-  if(abs(geometricNormal.y)>.5)metres.y=(radius-1.)*uBodyRadius;
-  else if(radialFace<.5)metres.x=(radius-1.)*uBodyRadius;
-  // Large fabrication bays establish a scale hierarchy before the smaller
-  // plates become resolvable. The terraces and buttresses casting their
-  // shadows are actual catalogue solids, rather than these material seams.
-  vec2 bay=metres/vec2(18000.,4600.);
-  vec2 bayCell=floor(bay);
-  float bayShade=mix(bodyHash(vec3(bayCell,uPhase)),.5,smoothstep(.3,1.1,terrainFootprint/4600.));
-  float row=floor(metres.y/1800.);
-  float panelWidth=1200.*(1.+floor(bodyHash(vec3(row,uPhase,19.))*3.));
-  vec2 plate=vec2(metres.x/panelWidth+bodyHash(vec3(row,uPhase,31.))*2.,metres.y/1800.);
-  float seams=max(plateSeam(plate.x,terrainFootprint/panelWidth),plateSeam(plate.y,terrainFootprint/1800.));
-  float coarse=filteredBodyNoise(vec3(metres*.00038,uPhase),pixelMetres*.00038);
-  float grain=filteredBodyNoise(point*uBodyRadius*.23,pixelMetres*.23);
-  float baySeams=max(plateSeam(bay.x,pixelMetres/18000.),plateSeam(bay.y,pixelMetres/4600.));
-  float panelShade=filteredBodyNoise(vec3(floor(plate),uPhase+11.),terrainFootprint/1200.);
-  vec3 steel=mix(vec3(.075,.093,.112),vec3(.24,.218,.172),bayShade*.72);
-  steel*=(.62+coarse*.26+panelShade*.36)*(1.-seams*.26)*(1.-baySeams*.34);
-  float subPanels=max(plateSeam(metres.x/96.,terrainFootprint/96.),plateSeam(metres.y/64.,terrainFootprint/64.));
-  steel*=1.-subPanels*.09;
-  float film=filteredBodyNoise(vec3(metres/vec2(37.,170.),uPhase+7.),terrainFootprint/37.);
-  steel*=.84+grain*.22+film*.12;
-  vec3 normal=geometricNormal;
-  float resolved=1.-smoothstep(.5,2.,pixelMetres*.23);
-  normal=normalize(normal+(tangent*(grain-.5)+vec3(0.,filteredBodyNoise(point*uBodyRadius*.19+31.,pixelMetres*.19)-.5,0.))*resolved*.055);
-  float diffuse=ringDirectLight(point,geometricNormal,normal);
-  vec3 color=steel*(.065+diffuse*1.2);
-  float gloss=halfSquared>1.e-12?pow(max(dot(normal,halfVector*inversesqrt(halfSquared)),0.),mix(54.,120.,1.-grain)):0.;
-  color+=steel*.9*gloss*diffuse*.5;
-  // Sparse service lights belong to fixed fabrication bays. Their emission
-  // is filtered to an area average, so approaching reveals stable lamps
-  // rather than respawning points or adding a glowing outline to every seam.
-  vec2 service=vec2(metres.x/1600.,metres.y/4600.);
-  vec2 serviceCell=floor(service),localService=fract(service);
-  float populated=mix(step(.70,bodyHash(vec3(serviceCell,uPhase+71.))),.3,smoothstep(.3,1.1,terrainFootprint/1600.));
-  float lamp=1.-smoothstep(.006,.006+max(terrainFootprint/4600.,.001),abs(localService.y-.08));
-  float windows=step(.16,localService.x)*(1.-step(.64,localService.x));
-  float serviceResolved=1.-smoothstep(.08,.45,terrainFootprint/1600.);
-  float emission=mix(.0023,lamp*windows,serviceResolved)*populated;
-  color+=vec3(1.,.47,.15)*emission*.9;
-  return color;
+  vec3 radial=normalize(vec3(point.x,0.,point.z));
+  if(ringTerrainHit||dot(geometricNormal,radial)<-.5)
+    return habitatSurface(point,geometricNormal,ray,distance,uSections[0].x,ringTerrainHit?ringTerrainMaterialNormal:geometricNormal);
+  return engineeringSurface(point,geometricNormal,ray,distance);
 }
 ${COSMIC_SPHERE_SURFACE_GLSL}
 `;
 
 export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, stellarTexture = null } = {}) {
+  // The slot owns this numeric metadata texture. Its three materials share it;
+  // image maps remain borrowed. Keep catalogue integers outside uniform-vector
+  // storage so the 64-section shader fits WebGL2's minimum uniform capacity.
+  const habitatTerrain=createEmptyRingHabitatGeometryTexture();
+  const ringLattices = new THREE.DataTexture(new Float32Array(RING_SECTION_CAPACITY * 4), RING_SECTION_CAPACITY, 1, THREE.RGBAFormat, THREE.FloatType);
+  ringLattices.name = 'Cosmic ring lattice metadata';
+  ringLattices.minFilter = THREE.NearestFilter;
+  ringLattices.magFilter = THREE.NearestFilter;
+  ringLattices.generateMipmaps = false;
+  ringLattices.needsUpdate = true;
   return {
+    uHabitatClimate: {value:0}, uHabitatEcology:{value:new THREE.Vector3(RING_HABITAT_ECOLOGY[0].forestCeiling,RING_HABITAT_ECOLOGY[0].snowLine,RING_HABITAT_ECOLOGY[0].treeDensity)}, uHabitatTerrain:{value:habitatTerrain},uHabitatGroupCount:{value:0},
     uBodyKind: { value: 0 }, uBodyRadius: { value: 1 }, uSphereRadius: { value: 1 }, uPhase: { value: 0 }, uRayMinimum: { value: 0 }, uVisibility: { value: 1 },
     uBodyCenter: { value: new THREE.Vector3() }, uBodyFrame: { value: new THREE.Matrix3() },
     uLight: { value: new THREE.Vector3() }, uTint: { value: new THREE.Color() }, uRinged: { value: false },
-    uSectionCount: { value: 0 }, uSections: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector4()) }, uGaps: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector2()) },
+    uRingLattices: { value: ringLattices }, uSectionCount: { value: 0 }, uSections: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector4()) }, uGaps: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector2()) },
     uSectionSupports: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector4()) },
     uPlasmaAxes: { value: Array.from({ length: 3 }, () => new THREE.Vector3()) }, uPlasmaRadii: { value: Array.from({ length: 3 }, () => new THREE.Vector2(1, 1)) },
     uSurface: { value: surfaceTexture }, uHasSurface: { value: Boolean(surfaceTexture) },
@@ -338,6 +257,19 @@ export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null,
 
 export function setCosmicBody(uniforms, body) {
   const radius = body.radius;
+  uniforms.uHabitatClimate.value=body.habitat?.climate??0; // Legacy bare rings use the temperate palette.
+  const ecology=body.habitat?body.habitat.ecology:RING_HABITAT_ECOLOGY[0];
+  uniforms.uHabitatEcology.value.set(ecology.forestCeiling,ecology.snowLine,ecology.treeDensity);
+  const groups=body.shape.type==='compound'?body.shape.terrainGroups:undefined;
+  const needsTerrain=Boolean(groups?.length),previousTerrain=uniforms.uHabitatTerrain.value;
+  if(previousTerrain.userData.isHabitatFull!==needsTerrain){
+    uniforms.uHabitatTerrain.value=needsTerrain?createRingHabitatGeometryTexture():createEmptyRingHabitatGeometryTexture();
+    previousTerrain.dispose();
+  }
+  uniforms.uHabitatGroupCount.value=setRingHabitatGeometry(uniforms.uHabitatTerrain.value,groups,radius);
+  const ringLattices = uniforms.uRingLattices.value, latticeData = ringLattices.image.data;
+  const previousSectionCount = uniforms.uSectionCount.value;
+  let latticeChanged = false;
   uniforms.uBodyKind.value = BODY_KINDS[body.kind];
   uniforms.uBodyRadius.value = radius;
   uniforms.uBodyCenter.value.fromArray(body.center).divideScalar(radius);
@@ -352,20 +284,41 @@ export function setCosmicBody(uniforms, body) {
   else for (let i = 0; i < body.shape.parts.length; i++) {
     const part = body.shape.parts[i];
     uniforms.uSections.value[i].set(part.innerRadius / radius, part.outerRadius / radius, part.minY / radius, part.maxY / radius);
+    const lattice=part.surfaceLattice;
     uniforms.uGaps.value[i].set(part.gapCenter, part.gapHalfAngle);
+    // Generated rings use <4096 columns, <128 rows and 24-bit seeds. Both
+    // packed integers therefore survive float32 upload exactly. In particular
+    // the admitted endpoints must not be recomputed from the rounded gap.
+    const offset = i * 4, counts = lattice ? lattice.columns * 128 + lattice.rows : 0;
+    // A negative seed word carries the tier bit. -seed-1 also represents a
+    // tiered zero seed; both ends of the 24-bit range remain exact float32.
+    const seed = lattice ? (lattice.tiered ? -lattice.seed-1 : lattice.seed) : 0;
+    const admitted = lattice ? lattice.firstColumn * 4096 + lattice.lastColumn : 0;
+    const depth = lattice ? Math.fround((lattice.outerRadius - lattice.innerRadius) / radius) : 0;
+    if (latticeData[offset] !== counts || latticeData[offset + 1] !== seed || latticeData[offset + 2] !== admitted || latticeData[offset + 3] !== depth) {
+      latticeData[offset] = counts; latticeData[offset + 1] = seed; latticeData[offset + 2] = admitted; latticeData[offset + 3] = depth;
+      latticeChanged = true;
+    }
+    const outerRadius=lattice?lattice.outerRadius:part.outerRadius;
     const middleY = (part.minY + part.maxY) * .5;
     if (part.gapHalfAngle > Math.PI * .5) {
       const angle = part.gapCenter + Math.PI, halfAngle = Math.PI - part.gapHalfAngle;
-      const middleRadius = (part.innerRadius + part.outerRadius) * .5;
-      const radialReach = (part.outerRadius - part.innerRadius) * .5 + part.outerRadius * (1 - Math.cos(halfAngle));
-      const tangentReach = part.outerRadius * Math.sin(halfAngle);
+      const middleRadius = (part.innerRadius + outerRadius) * .5;
+      const radialReach = (outerRadius - part.innerRadius) * .5 + outerRadius * (1 - Math.cos(halfAngle));
+      const tangentReach = outerRadius * Math.sin(halfAngle);
       uniforms.uSectionSupports.value[i].set(Math.cos(angle) * middleRadius / radius, middleY / radius,
         Math.sin(angle) * middleRadius / radius, Math.hypot(radialReach, tangentReach, (part.maxY - part.minY) * .5) / radius);
     } else {
       uniforms.uSectionSupports.value[i].set(0, middleY / radius, 0,
-        Math.hypot(part.outerRadius, (part.maxY - part.minY) * .5) / radius);
+        Math.hypot(outerRadius, (part.maxY - part.minY) * .5) / radius);
     }
   }
+  // Clear only retired sections when a slot changes shape, rather than
+  // scanning every texel or uploading an unchanged recipe on every frame.
+  for (let i = uniforms.uSectionCount.value * 4; i < previousSectionCount * 4; i++) if (latticeData[i] !== 0) {
+    latticeData[i] = 0; latticeChanged = true;
+  }
+  if (latticeChanged) ringLattices.needsUpdate = true;
   for (let i = 0; i < 3; i++) {
     const prominence = body.prominences?.[i];
     if (prominence) {

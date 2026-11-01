@@ -247,6 +247,75 @@ in `[0, π)`. `boundsRadius` must enclose the actual geometry: for a compound us
 at least `max(hypot(part.outerRadius, max(abs(part.minY), abs(part.maxY))))` over
 all parts. It is a spatial-query/CCD bound, never the solid collision surface.
 
+An exterior slab may also own `surfaceLattice`, constructed by
+`createRingSurfaceLattice(part, {pitch, rowPitch, depth, seed, tiered})`. This is a finite
+deterministic set of raised annular slabs, not a displacement texture. The
+descriptor stores cell counts, admitted columns and an unsigned seed; plates
+are evaluated into caller-owned scratch rather than retained as thousands of
+objects. Whole cells crossing a parent's missing arc are absent. Include the
+lattice's `outerRadius` in the solid bound. The generated cosmic rings use
+3000-by-1500-unit cells, with up to 64 units of raised foundations and 16 units
+of attached equipment. Tiered foundations own an implicit 8-by-8 child grid;
+integer masks arrange its occupied cells into service groups and leave real
+negative space. Child positions stay within their foundation, outside the
+original interior wall. The numeric GPU metadata consumes the CPU's admitted
+integer columns directly: rounding the angular gap cannot add a rendered-only
+plate. A signed numeric seed word carries the tier flag without discarding seed
+bits or reducing the row range. Surface material grooves and scratches are
+shading detail, not solids.
+
+An inner-ring habitat adds `terrainGroups`, a finite array of closed triangle
+landscapes. Each owns body-local `center` and conservative `radius`,
+center-relative `vertices`, outward triangle `faces`, lighting
+`normals`, and one static BVH from `buildTerrainMesh`. `nodes` and
+`triangleOrder` are shared by CPU and GPU. The builder validates topology once;
+queries reuse owned stacks. Exact nearest triangles plus half-open shared-edge
+parity provide signed distance. Continuous sphere contacts enumerate the
+finite triangle faces, edges and vertices admitted by that same BVH. Face
+normals come from the actual triangle, including zero-radius contacts; smooth
+vertex normals affect lighting and ecology only. Bounds reject queries without
+replacing the real surface. GPU sphere admission includes an arithmetic error
+bound; it never expands the triangles.
+
+`createRingHabitat` uses an independent named seed stream, preserving identity
+and the original layout stream. At most 32 sites each contain a 33-by-17 upper
+height grid, a buried 9-by-5 curved base, and closed sides: 606 vertices, 1208
+triangles and 879 BVH nodes per admitted patch. Eight deterministic mountain
+sources blend into continuous ridges, shoulders and valleys. Sites crossing a
+core gap or unable to attach inside the original bounds are omitted. Terrain
+extends toward the hollow interior. Its base stays buried in the core. The
+hollow center and structural gaps remain traversable; inner-floor mountains
+participate in the existing safe-position owner. This is static landscape
+geometry, not erosion, tectonics or a terrain-landing simulation. This grid
+alone does not promise fine rock geometry at single-unit proximity.
+
+The renderer allocates one fixed 512-by-289 RGBA32F texture (2,367,488 bytes)
+only for a slot currently holding terrain; other slots use a 16-byte empty
+sampler. Changing roles disposes the previous texture. Immutable unchanged
+metadata is skipped; changed meshes update the existing full backing storage.
+The global body cache also caps retained terrain at 1,310,720 triangles in
+addition to its 4096-address cap. These are resource bounds, not measured
+long-run heap, GC or frame-time guarantees.
+
+The single climate recipe supplies forest altitude, snow altitude and decorative
+tree density to both terrain materials and vegetation. The material adds
+world-fixed forest-canopy, soil, stone and water shading. Water has no retained
+bathymetry; the narrow shore tint is an optical approximation, not physical
+water depth. A near-field layer samples the actual retained upper triangles
+and adds bounded three-dimensional pine trunks and crowns. It lazily owns one
+4096-instance buffer, rebuilt only when body/terrain/recipe or the 480-unit
+camera tile changes. Its 800--1100-unit fade completes before disk-edge anchors
+change. Stable updates reuse uniforms and scratch state. Trees are decorative:
+they have no colliders, mass, simulated growth or gravity. The shared landscape
+mesh remains the solid surface. Finite inner-ring air and
+clouds are optical approximations. The existing volume pass supplies opaque
+scene depth, converted by the shared world-distance owner, so air and clouds
+stop at foreground ships and terrain. The nearest body hit also bounds their
+column. No far-end depth carrier or arbitrary surface bias decides whether a
+whole fog column draws. Current high-detail integration uses eight air and
+ninety-six cloud samples; short rendered tests do not prove its GPU budget on
+other devices.
+
 `shipRadius` expands only these new solids. Legacy `safeRadius` and
 `collisionClearance` retain their historical meanings and receive no additional
 ship-radius margin. `collision.setShipRadius(radius)` changes the current solid
@@ -322,6 +391,19 @@ final pose against the full queried union. After 64 unsuccessful advances it
 throws/reports `solid-recovery-scan-limit`. Recovery is a pose correction with
 zero flown distance; it is not collision-free travel through the correction
 path. It does not change world coordinates, seeds, or existing save contracts.
+
+Implicit plate sweeps clip the original segment to the raised shell (at most
+two radial intervals), enumerate conservative cell candidates and submit their
+finite features to the same exact-root solver. A consumer workspace admits 256
+plate candidates per sweep and 512 cells per nearest-lattice query. Exhaustion
+is explicit (`ring-surface-cell-budget` or `ring-surface-visitor-budget`), never
+a clear sweep; a standalone nearest query throws on work exhaustion. Generated
+ring fixtures exercise these limits, including high-speed complete crossings.
+The shader traverses angular/Y cells in increasing ray time, rejects the
+opposite radial half-plane, and marks an exhausted 80-cell traversal visibly
+invalid instead of presenting an incomplete smooth hull. Its float32 surface
+intersections retain the renderer's precision limits; this is not arbitrary
+precision physical geometry or a terrain landing system.
 
 ## Macro spheres and orbital phase rates
 
