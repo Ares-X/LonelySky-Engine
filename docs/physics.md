@@ -278,18 +278,35 @@ replacing the real surface. GPU sphere admission includes an arithmetic error
 bound; it never expands the triangles.
 
 `createRingHabitat` uses an independent named seed stream, preserving identity
-and the original layout stream. At most 32 sites each contain a 33-by-17 upper
-height grid, a buried 9-by-5 curved base, and closed sides: 606 vertices, 1208
-triangles and 879 BVH nodes per admitted patch. Eight deterministic mountain
-sources blend into continuous ridges, shoulders and valleys. Sites crossing a
-core gap or unable to attach inside the original bounds are omitted. Terrain
-extends toward the hollow interior. Its base stays buried in the core. The
-hollow center and structural gaps remain traversable; inner-floor mountains
-participate in the existing safe-position owner. This is static landscape
-geometry, not erosion, tectonics or a terrain-landing simulation. This grid
-alone does not promise fine rock geometry at single-unit proximity.
+and the original layout stream. At most 32 sites retain their original
+33-by-17 macro grid (561 vertices), a buried 9-by-2 curved base and closed sides.
+Eight deterministic mountain sources form ridges, shoulders and valleys. Up to
+two local outcrops replace selected upper triangles within this same closed
+mesh. Two levels of conforming shared-edge subdivision add normal-direction
+microrelief to their interiors. The resulting per-patch maximum is 1637 vertices
+and 3270 faces, within the shared 2048-vertex/4096-face/2048-node transport capacity.
+A fixed fixture observed 2047 nodes. The original three boundary edges and
+24-point natural transition remain unsplit. Outcrop footprint-diameter caps
+are 120--240 world units, further limited
+by the supporting face's inradius; the rise parameter is 50--120 units, scaled
+by the local profile. Outer transition vertices retain surface kind 0; raised
+interior vertices use kind 1 for exposed rock. Only the front fracture contains
+local 5--15-unit ledges. An inclined sheet and a through-cut front rim replace
+the former near-level top cap; its rear reconnects to the original slope and restores
+natural material on zero/low relief. The top sampler, GPU intersections
+and CCD consume these same retained faces and metadata. Sites crossing a core
+gap or unable to attach inside the original bounds are omitted. Terrain extends
+toward the hollow interior, with its base buried in the core. The hollow center
+and structural gaps remain traversable; inner-floor mountains participate in
+the existing safe-position owner. These are static landscapes and real local
+outcrops, not erosion, tectonics or a terrain-landing simulation.
+Microrelief has a finite geometric amplitude constraint to retain a radial graph
+on thin faces; it does not promise 3--8-unit displacement everywhere. Independent
+fixed probes observed real changes above 0.5 units and below 8 units. A recorded
+cold construction took 346 ms, subsequent constructions 247--277 ms. This is
+increased construction cost, not an FPS or long-cruise result.
 
-The renderer allocates one fixed 512-by-289 RGBA32F texture (2,367,488 bytes)
+The renderer allocates one fixed 512-by-769 RGBA32F texture (6,299,648 bytes)
 only for a slot currently holding terrain; other slots use a 16-byte empty
 sampler. Changing roles disposes the previous texture. Immutable unchanged
 metadata is skipped; changed meshes update the existing full backing storage.
@@ -302,19 +319,106 @@ tree density to both terrain materials and vegetation. The material adds
 world-fixed forest-canopy, soil, stone and water shading. Water has no retained
 bathymetry; the narrow shore tint is an optical approximation, not physical
 water depth. A near-field layer samples the actual retained upper triangles
-and adds bounded three-dimensional pine trunks and crowns. It lazily owns one
-4096-instance buffer, rebuilt only when body/terrain/recipe or the 480-unit
-camera tile changes. Its 800--1100-unit fade completes before disk-edge anchors
-change. Stable updates reuse uniforms and scratch state. Trees are decorative:
-they have no colliders, mass, simulated growth or gravity. The shared landscape
-mesh remains the solid surface. Finite inner-ring air and
-clouds are optical approximations. The existing volume pass supplies opaque
-scene depth, converted by the shared world-distance owner, so air and clouds
-stop at foreground ships and terrain. The nearest body hit also bounds their
-column. No far-end depth carrier or arbitrary surface bias decides whether a
-whole fog column draws. Current high-detail integration uses eight air and
-ninety-six cloud samples; short rendered tests do not prove its GPU budget on
-other devices.
+and adds decorative trunks, branches and foliage, capped at 4096 anchored
+trees. One master and three packed LOD buffers are owned lazily; low/middle/high
+tree meshes contain 196/2000/7472 triangles. Screen size selects their mixture;
+a 100-pixel tree uses the middle mesh and the highest mesh also has a
+240-world-unit distance limit. This is an explicit near-field art-cost increase,
+not a measured performance improvement. Anchors rebuild on body, terrain,
+recipe or 480-unit camera-tile changes; their 800--1100-unit fade finishes before
+disk-edge anchors change. A separate 48-unit near tile selects two or three
+named-seed companion trees around each nearby stand. Their roots are fixed
+8--18 units from the primary root and independently sample the actual terrain;
+240--320-unit fading completes before selection changes. The catalogue's worst
+lattice envelope is 3324 primary candidates plus three times 241 near stands,
+4047 of the existing 4096 capacity, without dropping primary trees. One CPU
+fixture retained 1846 primary and 349 companion roots, submitting about 1.65
+million triangles per visible or cold shadow draw, an increased art cost.
+Visual and shadow draws share the producer's normalized
+Uint8 vec3 `(coverage, LOD interval start, LOD interval end)`. Zero coverage or an
+empty interval casts nothing; shadow casters borrow these packed geometries
+without viewing-frustum culling. Two 2048-square shadow maps per active slot
+cover the whole forest and a 512-unit near crop, with about 40 MiB of attachment
+storage, dependent on depth-format implementation. Trees have no colliders,
+mass, growth or gravity; the landscape mesh remains the solid surface.
+
+The cosmic-body owner invalidates GPU-generated weather, shadow maps and
+temporal history at the application's existing context-loss boundary. The next
+normal preparation rebakes them even with the same descriptor and camera;
+immutable CPU terrain and borrowed image textures are retained. A state probe
+checks that lifecycle separately from actual native context-restoration proof.
+
+Optional borrowed twig colour/opacity atlases add resolved needle silhouettes
+to the existing three-dimensional sprays. Lit and depth draws share the same
+static UVs, atlas rectangle, opacity function and uniform records. The atlas
+rectangle's physical aspect comes from loaded image dimensions. Trunks and
+continuous cores remain geometric. Without the optional bundle, the complete
+procedural tree path remains available.
+
+A separate bounded near-field layer adds at most 8192 body-anchored grass tufts,
+each with six triangles, height 0.35--1.2 world units, on a four-unit grid. The
+same retained terrain sampler supplies roots, lighting normals and bare-rock
+coverage. The material's shared exposed-rock slope threshold, natural metadata,
+and existing altitude recipe exclude rock, water and snow. A 180-unit generation
+disk and 100--150-unit distance fade retain fixed world scale; projected blade
+width filters unresolved tufts. These static microstructures receive tree
+shadows but have no individual shadow maps, collision, wind or growth model.
+
+The embedding app may provide four borrowed rock/ground colour and OpenGL-normal
+maps with positive tile widths and measured linear RGB means. World-fixed
+triplanar sampling uses explicit derivatives; resolved colour detail modulates
+the existing biome around its unit mean rather than changing the biome during
+the distance fade. This does not add geometry or collision. Without that optional
+set the public engine retains its procedural materials. The app owns image-map
+loading and disposal; body slots own only their uniforms and numeric textures.
+The 64 support spheres share a second row of the lattice metadata texture,
+adding 1024 bytes while releasing 64 uniform vectors.
+
+Cloud billows use a leased, stationary 128-cubed RGBA8 density tile: 8 MiB at the
+base level, 9,586,980 bytes including mip levels, with an 8192-world-unit period.
+Four coverage knots store nonlinear density before mip averaging; the shader
+interpolates these stored densities instead of applying a threshold to averaged
+potential. This four-knot artistic model is not the exact continuous narrow
+threshold and not a physical condensation solver. Profile-correlated moments
+and four climate means calibrate unresolved coverage. One measured global
+normalizer is a density denominator, not a channel mean. Finite CPU calibration
+observed broad per-climate mass differences of -0.55% to +0.79% and fixed-ring
+column differences of +0.14% to +3.76%; these are not whole-universe conservation
+guarantees. A recorded cold tile build took about 546 ms. One 3D texture lookup
+is retained, but storage and texel bandwidth increased fourfold; no measured
+GPU performance improvement is claimed. Each active ring may also own a cylindrical RG8 weather
+cache, 4096 or 8192 by 128 texels (1 or 2 MiB), generated from the same analytic
+weather field. Interpolation and quantization are approximations, not identical
+images. This cache covers weather/coverage only, not three-dimensional billows
+or the complete cloud column; unsupported dimensions or texture capacity retain
+the analytic path.
+
+The body group owns one full-resolution optical reconstruction for its nearest
+visible habitat: one raw MRT and two history MRTs total 72 bytes/pixel
+(115.2 MB at 1600 by 1000, excluding driver overhead). The history sample count
+caps at 32, then uses a 1/32 exponential mean; it does not retain 32 frames.
+Current opaque scene depth rejects newly foreground geometry during resolve
+and presentation. The direct atmosphere path remains available. Primary rays
+of fully visible opaque bodies reuse a finite measured opaque-depth snapshot;
+without that snapshot, on unbounded/saturated background depth, and for partial
+bodies or reflected rays, they retain their own body intersection. Air and
+clouds stop at foreground ships and terrain, without a
+far-end depth carrier or arbitrary whole-column bias.
+
+The view uses eight air points and 96 stratified cloud points, with six solar
+samples per cloud-light query. Monte Carlo view points have no additional
+along-path density smoothing; fixed paired Gauss reflection and solar queries
+retain segment filtering. The shared view/reflection direct-light source uses
+relative `0.8 HG(0.65) + 0.2 HG(-0.25)`, with angular average 1 and cosine
+`dot(viewRay, lightTowardStar)`; these are artistic parameters using the
+[Henyey--Greenstein phase model](https://pages.nist.gov/SCATMECH/docs/phase.htm),
+not a complete multiple-scattering solution. Each pair of ordered cloud probes
+accumulates Beer transmission front to back, so the rear probe cannot bypass
+the front probe's extinction; mixed air remains a uniform-cell approximation.
+Material fine detail, water, air,
+clouds and their lighting remain optical approximations, not fluid or erosion
+simulation. Resource bounds and short captures establish neither long-run GPU,
+heap or GC behavior nor completed art acceptance or production release.
 
 `shipRadius` expands only these new solids. Legacy `safeRadius` and
 `collisionClearance` retain their historical meanings and receive no additional

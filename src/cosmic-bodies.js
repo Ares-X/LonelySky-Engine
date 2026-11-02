@@ -14,7 +14,8 @@ const PERIOD=32768/COSMIC_BODY_GRID_CELLS,WORLD_SIZE=32768*CELL_SIZE;
 const AXES=['x','y','z'],cache=new Map();
 // Detailed terrain is much larger than an empty candidate. Bound retained
 // geometry independently of the existing address count (32 full landscapes).
-const MAX_CACHED_TERRAIN_FACES=32*32*1280;
+// Keep the retained face budget fixed as individual near meshes become finer.
+const MAX_CACHED_TERRAIN_FACES=1_310_720;
 let cachedTerrainFaces=0;
 const wrap=(n,size)=>((n+size/2)%size+size)%size-size/2;
 const freeze=value=>{if(value&&typeof value==='object'){Object.values(value).forEach(freeze);Object.freeze(value);}return value;};

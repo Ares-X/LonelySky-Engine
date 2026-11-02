@@ -1,6 +1,12 @@
 import {createRingHabitatVegetation} from './ring-habitat-vegetation.js';
+import {createRingHabitatGroundcover} from './ring-habitat-groundcover.js';
+import {createRingHabitatShadows} from './ring-habitat-shadows.js';
+import {acquireHabitatCloudNoise} from './ring-habitat-cloud-noise.js';
+import {createRingHabitatTemporal} from './ring-habitat-temporal.js';
+import {createHabitatWeatherCache,acquireHabitatWeatherFallback} from './ring-habitat-weather-cache.js';
 import {createEmptyRingHabitatGeometryTexture} from './ring-habitat-geometry.js';
 import {COSMIC_WORLD_SCENE_DEPTH_GLSL} from './cosmic-scene-depth.js';
+import {isDepthVolumeVisible} from './depth-volume.js';
 import * as THREE from 'three';
 import { COSMIC_DEPTH_GLSL } from '../cosmic-structures.js';
 import { COSMIC_BODY_INTERSECTIONS_GLSL, COSMIC_BODY_SURFACE_GLSL, COSMIC_BODY_NOISE_GLSL, cosmicBodyUniforms, setCosmicBody } from './distant-landmark.js';
@@ -16,12 +22,10 @@ void main(){
   worldRay=uCameraRotation*(uInverseProjection*vec4(ndc,1.,1.)).xyz;
   gl_Position=vec4(ndc,0.,1.);
 }`;
-const commonFragment = /* glsl */`
+const bodyFragmentInputs = /* glsl */`
 precision highp float;
 precision highp int;
 in vec3 worldRay;
-out vec4 bodyColor;
-#define gl_FragColor bodyColor
 uniform mat4 projectionMatrix;
 uniform mat3 uViewRotation;
 uniform float uCameraNear;
@@ -39,6 +43,10 @@ void bodyDepth(vec3 direction,float physicalDistance){
     gl_FragDepth=.5*clip.z/clip.w+.5;
   #endif
 }
+`;
+const commonFragment = bodyFragmentInputs + /* glsl */`
+out vec4 bodyColor;
+#define gl_FragColor bodyColor
 `;
 const opaqueFragment = commonFragment + COSMIC_BODY_SURFACE_GLSL + /* glsl */`
 void main(){
@@ -86,7 +94,25 @@ void main(){
 // planetary-ring plane gives two unrelated surfaces one depth and cuts the
 // atmosphere at the plane. The exponential shell is an artistic single-scatter
 // approximation; it is transparent and does not change the solid boundary.
-const atmosphereFragment = commonFragment + COSMIC_WORLD_SCENE_DEPTH_GLSL + COSMIC_BODY_NOISE_GLSL + RING_HABITAT_AIR_GLSL + RING_HABITAT_ATMOSPHERE_GLSL + /* glsl */`
+const atmosphereInputs = COSMIC_WORLD_SCENE_DEPTH_GLSL + COSMIC_BODY_NOISE_GLSL + RING_HABITAT_AIR_GLSL + RING_HABITAT_ATMOSPHERE_GLSL;
+// The temporal owner consumes exactly the same full-quality optical integral.
+// Store linear premultiplied radiance and physical interval distances before
+// tone mapping; the presentation pass alone maps and blends the result.
+const rawHabitatAtmosphereFragment = bodyFragmentInputs + atmosphereInputs + /* glsl */`
+layout(location=0) out vec4 habitatRawColor;
+layout(location=1) out vec4 habitatRawMetadata;
+void main(){
+  vec3 direction=normalize(worldRay),ray=uBodyFrame*direction,origin=-uBodyFrame*uBodyCenter;
+  float minimum=uCameraNear/uBodyRadius/max(-(uViewRotation*direction).z,1.e-8);
+  float maximum=sceneWorldPhysicalLimit(direction)/uBodyRadius;
+  vec3 color;float alpha,distance;
+  habitatAtmosphere(origin,ray,minimum,maximum,color,alpha,distance);
+  float opacity=alpha*uVisibility;
+  habitatRawColor=vec4(color*opacity,opacity);
+  habitatRawMetadata=vec4(distance*uBodyRadius,habitatColumnMeanDistance*uBodyRadius,
+    habitatColumnMaximum*uBodyRadius,habitatColumnValid?1.:0.);
+}`;
+const atmosphereFragment = commonFragment + atmosphereInputs + /* glsl */`
 void main(){
   vec3 direction=normalize(worldRay),ray=uBodyFrame*direction,origin=-uBodyFrame*uBodyCenter;
   float minimum=uCameraNear/uBodyRadius/max(-(uViewRotation*direction).z,1.e-8);
@@ -170,15 +196,54 @@ function screenBounds(body, camera, viewRotation, out) {
  * and are released together. The caller owns that bounded catalogue query.
  */
 export function createCosmicBodies(options = {}) {
+  // The embedding app owns optional image maps. Reject an incomplete set at
+  // this public boundary, before acquiring shared textures or GPU owners.
+  const habitatMaterials=options.habitatMaterials;
+  if(habitatMaterials!=null){
+    for(const key of ['rockColor','rockNormal','groundColor','groundNormal'])
+      if(habitatMaterials[key]?.isTexture!==true)throw new TypeError(`Habitat material ${key} must be a Three texture`);
+    if(!Number.isFinite(habitatMaterials.rockTileSize)||habitatMaterials.rockTileSize<=0
+      ||!Number.isFinite(habitatMaterials.groundTileSize)||habitatMaterials.groundTileSize<=0)
+      throw new RangeError('Habitat material tile sizes must be positive world-unit lengths');
+    for(const key of ['rockColorMean','groundColorMean']){
+      const mean=habitatMaterials[key];
+      if(!Array.isArray(mean)||mean.length!==3||mean.some(value=>!Number.isFinite(value)||value<=0||value>1))
+        throw new RangeError(`Habitat material ${key} must contain three positive linear reflectances`);
+    }
+  }
+  const foliageMaterial=options.foliageMaterial;
+  if(foliageMaterial!=null){
+    for(const key of ['color','alpha'])
+      if(foliageMaterial[key]?.isTexture!==true)throw new TypeError(`Habitat foliage ${key} must be a Three texture`);
+    const image=foliageMaterial.color.image;
+    if(!image||!Number.isFinite(image.width)||image.width<=0||!Number.isFinite(image.height)||image.height<=0)
+      throw new RangeError('Habitat foliage colour atlas must have loaded dimensions');
+    const rect=foliageMaterial.uvRect;
+    if(!Array.isArray(rect)||rect.length!==4||rect.some(value=>!Number.isFinite(value)||value<0||value>1)
+      ||rect[0]>=rect[2]||rect[1]>=rect[3])throw new RangeError('Habitat foliage UV rectangle must have positive area inside the atlas');
+  }
   const group = new THREE.Group();
+  // Slots borrow the same stationary field. The group owns one small empty
+  // sampler and lazily one real tile, never one density texture per body.
+  const emptyCloudNoise=acquireHabitatCloudNoise({empty:true});
+  const emptyWeather=acquireHabitatWeatherFallback();
+  let cloudNoise=null;
   group.name = 'Physical cosmic body';
   group.visible = false;
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3));
   geometry.setIndex([0, 1, 2, 0, 2, 3]);
+  // One full-resolution history serves the nearest visible habitat. Other
+  // rings retain their complete direct integral, without per-body histories.
+  const temporal=createRingHabitatTemporal({geometry,vertexShader,rawFragmentShader:rawHabitatAtmosphereFragment});
+  let temporalEntry=null;
   const entries = [];
   const createEntry = () => {
     const uniforms = cosmicBodyUniforms(options);
+    uniforms.uHabitatCloudNoise.value=emptyCloudNoise.texture;
+    uniforms.uHabitatCloudNormalizer.value=emptyCloudNoise.normalizer;
+    uniforms.uHabitatWeatherMap.value=emptyWeather.texture;
+    const shadows=createRingHabitatShadows({uniforms});
     uniforms.uInverseProjection = { value: new THREE.Matrix4() };
     uniforms.uCameraRotation = { value: new THREE.Matrix3() };
     uniforms.uViewRotation = { value: new THREE.Matrix3() };
@@ -204,8 +269,9 @@ export function createCosmicBodies(options = {}) {
     const opaque = new THREE.Mesh(geometry, opaqueMaterial), overlay = new THREE.Mesh(geometry, overlayMaterial);
     const atmosphere = new THREE.Mesh(geometry,atmosphereMaterial);
     atmosphere.name='Cosmic optical atmosphere';atmosphere.frustumCulled=false;
-    const vegetation=createRingHabitatVegetation();
-    atmosphere.visible=false;opaque.add(atmosphere,vegetation);
+    const vegetation=createRingHabitatVegetation({shadowUniforms:uniforms,foliageMaterial:foliageMaterial??null});
+    const groundcover=createRingHabitatGroundcover({shadowUniforms:uniforms});
+    atmosphere.visible=false;opaque.add(atmosphere,vegetation,groundcover);
     // The existing volume pass owns the borrowed opaque-depth texture. Clip
     // scattering at actual foreground geometry, rather than using a distant
     // transparent carrier that can fight the floor or cover the ship.
@@ -213,21 +279,51 @@ export function createCosmicBodies(options = {}) {
       uniforms.uSceneDepth.value=texture;uniforms.uHasSceneDepth.value=texture?1:0;
       if(texture){uniforms.uDepthResolution.value.set(width,height);uniforms.uCameraNearFar.value.set(viewCamera.near,viewCamera.far);}
     };
+    atmosphere.userData.prepareVolume=(renderer,width,height,viewCamera)=>{
+      if(temporalEntry===entry)temporal.prepare(renderer,width,height,viewCamera);
+    };
+    // The depth-compositing pass alone can enable presentation. Ordinary
+    // renderer/RenderPass consumers keep the complete direct optical integral.
+    atmosphere.userData.setVolumePreparation=enabled=>{
+      atmosphere.material=enabled&&temporalEntry===entry?temporal.material:atmosphereMaterial;
+    };
     opaque.name = 'Cosmic solid surface'; overlay.name = 'Cosmic translucent rings and prominences';
     opaque.frustumCulled = false; overlay.frustumCulled = false;
     opaque.renderOrder = 2; overlay.renderOrder = 2;
     group.add(opaque, overlay);
-    const entry = { uniforms, opaque, overlay, atmosphere, vegetation, active:false,vegetationFrame:{body:null,camera:null,viewportHeight:1,pixelRatio:1} };
+    const entry = { uniforms, opaque, overlay, atmosphere, atmosphereMaterial, vegetation, groundcover, shadows, weather:null,
+      weatherDescriptor:{bodyId:null,bodyRadius:0,groundRadius:0,minY:0,maxY:0,phase:0,climate:0},
+      active:false,vegetationFrame:{body:null,camera:null,viewportHeight:1,pixelRatio:1,climate:0} };
     entries.push(entry);
     return entry;
   };
   createEntry();
   let disposed = false;
+  const releaseWeather=entry=>{
+    if(entry.weather){entry.weather.dispose();entry.weather=null;}
+    entry.uniforms.uHabitatWeatherMap.value=emptyWeather.texture;
+    entry.uniforms.uHabitatWeatherReady.value=0;
+  };
+  // Render-target contents belong to one GL context generation. Retain the
+  // CPU-backed terrain/maps and rebuild only GPU-derived caches on next prepare.
+  group.userData.invalidateGpuCaches=()=>{
+    if(disposed)return;
+    temporal.clear();temporalEntry=null;
+    for(const entry of entries){
+      entry.atmosphere.material=entry.atmosphereMaterial;
+      entry.shadows.clear();releaseWeather(entry);
+    }
+  };
   const retireEntry=entry=>{
     entry.opaque.visible=false;entry.overlay.visible=false;entry.atmosphere.visible=false;
+    entry.atmosphere.material=entry.atmosphereMaterial;
+    if(temporalEntry===entry){temporal.clear();temporalEntry=null;}
+    entry.shadows.clear();
+    releaseWeather(entry);
     if(!entry.active)return;
     entry.active=false;
     entry.vegetationFrame.body=null;entry.vegetation.userData.update(entry.vegetationFrame);
+    entry.groundcover.userData.clear();
     const terrain=entry.uniforms.uHabitatTerrain.value;
     if(terrain.userData.isHabitatFull){terrain.dispose();entry.uniforms.uHabitatTerrain.value=createEmptyRingHabitatGeometryTexture();}
     entry.uniforms.uHabitatGroupCount.value=0;
@@ -258,6 +354,15 @@ export function createCosmicBodies(options = {}) {
     atmosphere.visible=visible&&(body.kind==='gas-giant'||body.kind==='ring'&&body.shape.parts.length>=3);
     if (!visible) return;
     setCosmicBody(uniforms, body);
+    const hasHabitat=body.kind==='ring'&&body.shape.parts.length>=3;
+    if(hasHabitat){
+      const d=entry.weatherDescriptor,sections=uniforms.uSections.value;
+      d.bodyId=body.id;d.bodyRadius=body.radius;d.groundRadius=sections[0].x;
+      d.minY=sections[0].z;d.maxY=sections[2].w;d.phase=uniforms.uPhase.value;d.climate=uniforms.uHabitatClimate.value;
+    }else if(entry.weather)releaseWeather(entry);
+    if(hasHabitat&&!cloudNoise)cloudNoise=acquireHabitatCloudNoise();
+    const noise=hasHabitat?cloudNoise:emptyCloudNoise;
+    uniforms.uHabitatCloudNoise.value=noise.texture;uniforms.uHabitatCloudNormalizer.value=noise.normalizer;
     uniforms.uInverseProjection.value.copy(camera.projectionMatrixInverse);
     uniforms.uCameraRotation.value.setFromMatrix4(camera.matrixWorld);
     uniforms.uCameraNear.value = camera.near;
@@ -265,7 +370,9 @@ export function createCosmicBodies(options = {}) {
     uniforms.uPixelAngle.value = 2 / (camera.projectionMatrix.elements[5] * viewportHeight * pixelRatio);
     const vegetationFrame=entry.vegetationFrame;
     vegetationFrame.body=body;vegetationFrame.camera=camera;vegetationFrame.viewportHeight=viewportHeight;vegetationFrame.pixelRatio=pixelRatio;
+    vegetationFrame.climate=uniforms.uHabitatClimate.value;
     entry.vegetation.userData.update(vegetationFrame);
+    entry.groundcover.userData.update(vegetationFrame);
   };
   group.userData.update = ({ body = null, bodies = null, camera, viewportHeight, pixelRatio = 1 }) => {
     if (disposed) return;
@@ -276,16 +383,57 @@ export function createCosmicBodies(options = {}) {
     for (let i = 0; i < count; i++) updateEntry(entries[i] || createEntry(), bodies === null ? body : bodies[i], camera, viewportHeight, pixelRatio);
     for (let i = count; i < entries.length; i++)retireEntry(entries[i]);
   };
+  // Render directional vegetation depth before the main pass. A separate
+  // prepare phase avoids recursively rendering from an object's draw callback.
+  group.userData.prepare=renderer=>{
+    if(disposed)return;
+    let selected=null,nearest=Infinity;
+    for(const entry of entries){
+      entry.atmosphere.material=entry.atmosphereMaterial;
+      if(entry.active&&entry.opaque.visible&&entry.vegetation.visible)
+        entry.shadows.prepare(renderer,entry.vegetation,entry.vegetationFrame.body.light);
+      else entry.shadows.clear();
+      if(entry.active&&entry.atmosphere.visible&&entry.uniforms.uBodyKind.value===1
+        &&isDepthVolumeVisible(entry.atmosphere,entry.vegetationFrame.camera)){
+        if(!entry.weather)entry.weather=createHabitatWeatherCache({uniforms:entry.uniforms});
+        entry.weather.prepare(renderer,entry.weatherDescriptor);
+        const center=entry.uniforms.uBodyCenter.value,radius=entry.uniforms.uBodyRadius.value;
+        const distance=center.length()*radius;
+        if(distance<nearest){nearest=distance;selected=entry;}
+      }
+    }
+    if(selected&&temporal.supported(renderer)){
+      temporal.bind(selected.uniforms,selected.vegetationFrame.body.id);
+      temporalEntry=selected;
+    }else if(temporalEntry){temporal.clear();temporalEntry=null;}
+  };
   Object.defineProperty(group.userData,'vegetationCount',{get(){
     let count=0;for(const entry of entries)if(entry.opaque.visible&&entry.vegetation.visible)count+=entry.vegetation.userData.stats.instances;
     return count;
+  }});
+  Object.defineProperty(group.userData,'groundcoverCount',{get(){
+    let count=0;for(const entry of entries)if(entry.opaque.visible&&entry.groundcover.visible)count+=entry.groundcover.userData.stats.instances;
+    return count;
+  }});
+  Object.defineProperty(group.userData,'shadowMapCount',{get(){
+    let count=0;for(const entry of entries){
+      const u=entry.shadows.uniforms;
+      if(u.uVegetationShadowEnabled.value>0){count+=Number(u.uVegetationShadow.value!==null)+Number(u.uVegetationShadowNear.value!==null);}
+    }
+    return count;
+  }});
+  group.userData.habitatTemporal=temporal.stats;
+  Object.defineProperty(group.userData,'weatherCacheBytes',{get(){
+    let bytes=0;for(const entry of entries)if(entry.weather)bytes+=entry.weather.stats.bytes;return bytes;
   }});
   group.userData.dispose = () => {
     if (disposed) return;
     disposed = true;
     group.visible = false;
+    temporalEntry=null;temporal.dispose();
     geometry.dispose();
-    for (const entry of entries) { entry.opaque.material.dispose(); entry.overlay.material.dispose(); entry.atmosphere.material.dispose();entry.vegetation.userData.dispose();entry.vegetationFrame.body=null;entry.uniforms.uRingLattices.value.dispose();entry.uniforms.uHabitatTerrain.value.dispose();entry.uniforms.uSceneDepth.value=null;entry.opaque.clear(); }
+    for (const entry of entries) { entry.shadows.dispose();if(entry.weather)entry.weather.dispose();entry.opaque.material.dispose(); entry.overlay.material.dispose(); entry.atmosphereMaterial.dispose();entry.vegetation.userData.dispose();entry.groundcover.userData.dispose();entry.vegetationFrame.body=null;entry.uniforms.uRingLattices.value.dispose();entry.uniforms.uHabitatTerrain.value.dispose();entry.uniforms.uSceneDepth.value=null;entry.uniforms.uHabitatCloudNoise.value=null;entry.uniforms.uHabitatWeatherMap.value=null;entry.opaque.clear(); }
+    if(cloudNoise){cloudNoise.release();cloudNoise=null;}emptyCloudNoise.release();emptyWeather.release();
     entries.length = 0;
     group.clear();
   };

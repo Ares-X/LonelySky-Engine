@@ -1,9 +1,12 @@
+import {COSMIC_BODY_NOISE_GLSL} from './cosmic-body-noise.js';
+export {COSMIC_BODY_NOISE_GLSL} from './cosmic-body-noise.js';
 import {RING_HABITAT_ECOLOGY} from '../ring-habitat.js';
 import * as THREE from 'three';
 import {COSMIC_SPHERE_SURFACE_GLSL} from './cosmic-sphere-surface.js';
 import {RING_ENGINEERING_MATERIAL_GLSL} from './ring-engineering-material.js';
 import {RING_HABITAT_SURFACE_GLSL} from './ring-habitat-surface.js';
 import {RING_HABITAT_AIR_GLSL} from './ring-habitat-atmosphere.js';
+import {RING_HABITAT_SHADOW_GLSL,createRingHabitatShadowUniforms} from './ring-habitat-shadows.js';
 import {RING_HABITAT_GEOMETRY_GLSL,createRingHabitatGeometryTexture,createEmptyRingHabitatGeometryTexture,setRingHabitatGeometry} from './ring-habitat-geometry.js';
 import {RING_SURFACE_LATTICE_GLSL} from '../ring-surface-lattice.js';
 
@@ -20,7 +23,6 @@ uniform vec3 uBodyCenter,uLight,uTint,uHabitatEcology;
 uniform mat3 uBodyFrame;
 uniform vec4 uSections[${RING_SECTION_CAPACITY}];
 uniform vec2 uGaps[${RING_SECTION_CAPACITY}];
-uniform vec4 uSectionSupports[${RING_SECTION_CAPACITY}];
 uniform highp sampler2D uRingLattices;
 uniform bool uRinged;
 uniform vec3 uPlasmaAxes[3];
@@ -69,14 +71,15 @@ ${RING_SURFACE_LATTICE_GLSL}
 ${RING_HABITAT_GEOMETRY_GLSL}
 bool ringGeometryOverflow=false,ringTerrainHit=false;
 vec3 ringTerrainMaterialNormal=vec3(0.);
+float ringTerrainRockCoverage=0.;
 bool ringCast(vec3 origin,vec3 ray,float minimum,out vec3 point,out vec3 normal,out float nearest){
-  ringTerrainHit=false;nearest=1.e25;point=vec3(0.);normal=vec3(0.);
+  ringTerrainHit=false;ringTerrainRockCoverage=0.;nearest=1.e25;point=vec3(0.);normal=vec3(0.);
   for(int part=0;part<${RING_SECTION_CAPACITY};part++){
     if(part>=uSectionCount)break;
     // A short buttress occupies a small part of the full ring. Its catalogue
     // support sphere rejects rays before the analytic slab intersections;
     // it never substitutes for the actual curved solid or writes depth.
-    vec4 support=uSectionSupports[part];
+    vec4 support=texelFetch(uRingLattices,ivec2(part,1),0);
     vec3 relative=origin-support.xyz;
     float along=dot(relative,ray),perp2=dot(cross(relative,ray),cross(relative,ray));
     float disc=support.w*support.w-perp2;
@@ -96,7 +99,7 @@ bool ringCast(vec3 origin,vec3 ray,float minimum,out vec3 point,out vec3 normal,
   }
   vec3 terrainPoint,terrainNormal;float terrainDistance;
   if(habitatTerrainCast(origin,ray,minimum,nearest,terrainPoint,terrainNormal,terrainDistance)){
-    nearest=terrainDistance;point=terrainPoint;normal=terrainNormal;ringTerrainHit=true;ringTerrainMaterialNormal=habitatTerrainShadingNormal;
+    nearest=terrainDistance;point=terrainPoint;normal=terrainNormal;ringTerrainHit=true;ringTerrainMaterialNormal=habitatTerrainShadingNormal;ringTerrainRockCoverage=habitatTerrainRockCoverage;
   }
   if(habitatTerrainOverflow>.5){ringGeometryOverflow=true;nearest=max(minimum+1.e-6,min(nearest,1.));point=origin+ray*nearest;normal=-ray;return true;}
   return nearest<1.e24;
@@ -150,19 +153,14 @@ float plasmaCast(vec3 origin,vec3 ray,out float nearest){
 }
 `;
 
-export const COSMIC_BODY_NOISE_GLSL = /* glsl */`
-float bodyHash(vec3 p){p=fract(p*.1031);p+=dot(p,p.yzx+33.33);return fract((p.x+p.y)*p.z);}
-float bodyNoise(vec3 p){
-  vec3 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
-  return mix(mix(mix(bodyHash(i),bodyHash(i+vec3(1,0,0)),f.x),mix(bodyHash(i+vec3(0,1,0)),bodyHash(i+vec3(1,1,0)),f.x),f.y),
-    mix(mix(bodyHash(i+vec3(0,0,1)),bodyHash(i+vec3(1,0,1)),f.x),mix(bodyHash(i+vec3(0,1,1)),bodyHash(i+vec3(1,1,1)),f.x),f.y),f.z);
-}
-float filteredBodyNoise(vec3 p,float footprint){return mix(bodyNoise(p),.5,smoothstep(.3,1.1,footprint));}
-`;
 
 export const COSMIC_BODY_SURFACE_GLSL = /* glsl */`
 uniform sampler2D uSurface,uClouds,uStellar;
 uniform bool uHasSurface,uHasClouds,uHasStellar;
+uniform sampler2D uHabitatRockColor,uHabitatRockNormal,uHabitatGroundColor,uHabitatGroundNormal;
+uniform bool uHasHabitatMaterials;
+uniform vec2 uHabitatMaterialTileSize;
+uniform vec3 uHabitatRockColorMean,uHabitatGroundColorMean;
 ${COSMIC_BODY_NOISE_GLSL}
 float plateSeam(float p,float footprint){
   float edge=min(fract(p),1.-fract(p));
@@ -219,35 +217,49 @@ float ringDirectLight(vec3 point,vec3 geometricNormal,vec3 materialNormal){
   return diffuse;
 }
 ${RING_HABITAT_AIR_GLSL}
+${RING_HABITAT_SHADOW_GLSL}
 ${RING_ENGINEERING_MATERIAL_GLSL}
 ${RING_HABITAT_SURFACE_GLSL}
 vec3 ringSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance){
   vec3 radial=normalize(vec3(point.x,0.,point.z));
   if(ringTerrainHit||dot(geometricNormal,radial)<-.5)
-    return habitatSurface(point,geometricNormal,ray,distance,uSections[0].x,ringTerrainHit?ringTerrainMaterialNormal:geometricNormal);
+    return habitatSurface(point,geometricNormal,ray,distance,uSections[0].x,ringTerrainHit?ringTerrainMaterialNormal:geometricNormal,ringTerrainRockCoverage);
   return engineeringSurface(point,geometricNormal,ray,distance);
 }
 ${COSMIC_SPHERE_SURFACE_GLSL}
 `;
 
-export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, stellarTexture = null } = {}) {
+export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, stellarTexture = null, habitatMaterials = null } = {}) {
+  // This optional set is borrowed from the embedding app. The public engine
+  // retains its procedural material path without game-owned image assets.
   // The slot owns this numeric metadata texture. Its three materials share it;
-  // image maps remain borrowed. Keep catalogue integers outside uniform-vector
-  // storage so the 64-section shader fits WebGL2's minimum uniform capacity.
+  // image maps remain borrowed. Row 0 stores catalogue lattice integers/depth;
+  // row 1 stores normalized support spheres, outside uniform-vector storage.
   const habitatTerrain=createEmptyRingHabitatGeometryTexture();
-  const ringLattices = new THREE.DataTexture(new Float32Array(RING_SECTION_CAPACITY * 4), RING_SECTION_CAPACITY, 1, THREE.RGBAFormat, THREE.FloatType);
+  const ringLattices = new THREE.DataTexture(new Float32Array(RING_SECTION_CAPACITY * 2 * 4), RING_SECTION_CAPACITY, 2, THREE.RGBAFormat, THREE.FloatType);
   ringLattices.name = 'Cosmic ring lattice metadata';
   ringLattices.minFilter = THREE.NearestFilter;
   ringLattices.magFilter = THREE.NearestFilter;
   ringLattices.generateMipmaps = false;
   ringLattices.needsUpdate = true;
   return {
+    ...createRingHabitatShadowUniforms(),
+    uHabitatCloudNoise:{value:null},uHabitatCloudNormalizer:{value:1},
+    uHabitatSampleIndex:{value:0},
+    uHabitatWeatherMap:{value:null},uHabitatWeatherReady:{value:0},uHabitatWeatherBand:{value:new THREE.Vector2(0,1)},
+    uHasHabitatMaterials:{value:habitatMaterials!==null},
+    uHabitatRockColor:{value:habitatMaterials===null?null:habitatMaterials.rockColor},
+    uHabitatRockNormal:{value:habitatMaterials===null?null:habitatMaterials.rockNormal},
+    uHabitatGroundColor:{value:habitatMaterials===null?null:habitatMaterials.groundColor},
+    uHabitatGroundNormal:{value:habitatMaterials===null?null:habitatMaterials.groundNormal},
+    uHabitatMaterialTileSize:{value:new THREE.Vector2(habitatMaterials===null?1:habitatMaterials.rockTileSize,habitatMaterials===null?1:habitatMaterials.groundTileSize)},
+    uHabitatRockColorMean:{value:new THREE.Vector3().fromArray(habitatMaterials===null?[1,1,1]:habitatMaterials.rockColorMean)},
+    uHabitatGroundColorMean:{value:new THREE.Vector3().fromArray(habitatMaterials===null?[1,1,1]:habitatMaterials.groundColorMean)},
     uHabitatClimate: {value:0}, uHabitatEcology:{value:new THREE.Vector3(RING_HABITAT_ECOLOGY[0].forestCeiling,RING_HABITAT_ECOLOGY[0].snowLine,RING_HABITAT_ECOLOGY[0].treeDensity)}, uHabitatTerrain:{value:habitatTerrain},uHabitatGroupCount:{value:0},
     uBodyKind: { value: 0 }, uBodyRadius: { value: 1 }, uSphereRadius: { value: 1 }, uPhase: { value: 0 }, uRayMinimum: { value: 0 }, uVisibility: { value: 1 },
     uBodyCenter: { value: new THREE.Vector3() }, uBodyFrame: { value: new THREE.Matrix3() },
     uLight: { value: new THREE.Vector3() }, uTint: { value: new THREE.Color() }, uRinged: { value: false },
     uRingLattices: { value: ringLattices }, uSectionCount: { value: 0 }, uSections: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector4()) }, uGaps: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector2()) },
-    uSectionSupports: { value: Array.from({ length: RING_SECTION_CAPACITY }, () => new THREE.Vector4()) },
     uPlasmaAxes: { value: Array.from({ length: 3 }, () => new THREE.Vector3()) }, uPlasmaRadii: { value: Array.from({ length: 3 }, () => new THREE.Vector2(1, 1)) },
     uSurface: { value: surfaceTexture }, uHasSurface: { value: Boolean(surfaceTexture) },
     uClouds: { value: cloudTexture }, uHasClouds: { value: Boolean(cloudTexture) },
@@ -301,22 +313,34 @@ export function setCosmicBody(uniforms, body) {
     }
     const outerRadius=lattice?lattice.outerRadius:part.outerRadius;
     const middleY = (part.minY + part.maxY) * .5;
+    let supportX=0,supportZ=0,supportRadius;
     if (part.gapHalfAngle > Math.PI * .5) {
       const angle = part.gapCenter + Math.PI, halfAngle = Math.PI - part.gapHalfAngle;
       const middleRadius = (part.innerRadius + outerRadius) * .5;
       const radialReach = (outerRadius - part.innerRadius) * .5 + outerRadius * (1 - Math.cos(halfAngle));
       const tangentReach = outerRadius * Math.sin(halfAngle);
-      uniforms.uSectionSupports.value[i].set(Math.cos(angle) * middleRadius / radius, middleY / radius,
-        Math.sin(angle) * middleRadius / radius, Math.hypot(radialReach, tangentReach, (part.maxY - part.minY) * .5) / radius);
+      supportX=Math.cos(angle)*middleRadius/radius;supportZ=Math.sin(angle)*middleRadius/radius;
+      supportRadius=Math.hypot(radialReach,tangentReach,(part.maxY-part.minY)*.5)/radius;
     } else {
-      uniforms.uSectionSupports.value[i].set(0, middleY / radius, 0,
-        Math.hypot(outerRadius, (part.maxY - part.minY) * .5) / radius);
+      supportRadius=Math.hypot(outerRadius,(part.maxY-part.minY)*.5)/radius;
+    }
+    // Match the former uniform upload's float32 values. Comparing the rounded
+    // values avoids scheduling another texture upload for unchanged doubles.
+    supportX=Math.fround(supportX);supportZ=Math.fround(supportZ);
+    const supportY=Math.fround(middleY/radius);supportRadius=Math.fround(supportRadius);
+    const supportOffset=RING_SECTION_CAPACITY*4+offset;
+    if(latticeData[supportOffset]!==supportX||latticeData[supportOffset+1]!==supportY||
+      latticeData[supportOffset+2]!==supportZ||latticeData[supportOffset+3]!==supportRadius){
+      latticeData[supportOffset]=supportX;latticeData[supportOffset+1]=supportY;
+      latticeData[supportOffset+2]=supportZ;latticeData[supportOffset+3]=supportRadius;latticeChanged=true;
     }
   }
   // Clear only retired sections when a slot changes shape, rather than
   // scanning every texel or uploading an unchanged recipe on every frame.
-  for (let i = uniforms.uSectionCount.value * 4; i < previousSectionCount * 4; i++) if (latticeData[i] !== 0) {
-    latticeData[i] = 0; latticeChanged = true;
+  for (let i = uniforms.uSectionCount.value * 4; i < previousSectionCount * 4; i++) {
+    if(latticeData[i]!==0){latticeData[i]=0;latticeChanged=true;}
+    const supportOffset=RING_SECTION_CAPACITY*4+i;
+    if(latticeData[supportOffset]!==0){latticeData[supportOffset]=0;latticeChanged=true;}
   }
   if (latticeChanged) ringLattices.needsUpdate = true;
   for (let i = 0; i < 3; i++) {

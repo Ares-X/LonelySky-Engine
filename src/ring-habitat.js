@@ -1,7 +1,7 @@
 import {randomFromSeed,hashSeed} from './random.js';
 import {buildTerrainMesh} from './mesh-terrain.js';
 
-const TAU=Math.PI*2,TOP_X=33,TOP_Y=17,BASE_X=9,BASE_Y=5;
+const TAU=Math.PI*2,TOP_X=33,TOP_Y=17,BASE_X=9,BASE_Y=2;
 const CLIMATES=new Map([['silver-dust',0],['dark-rift',1],['old-gold',2],['tidal-islands',3]]);
 const angleDistance=(a,b)=>Math.abs(Math.atan2(Math.sin(a-b),Math.cos(a-b)));
 const freeze=value=>{if(value&&typeof value==='object'){for(const child of Object.values(value))freeze(child);Object.freeze(value);}return value;};
@@ -31,6 +31,302 @@ function perimeter(nx,ny,offset=0){
   for(let x=nx-1;x>0;x--)result.push(offset+(ny-1)*nx+x);
   for(let y=ny-1;y>0;y--)result.push(offset+y*nx);
   return result;
+}
+function triangulateRockSector(polygon,uv,faces,metric,vertices,center){
+  // A sector between nested ledges is a simple concave polygon. Clipping
+  // ears keeps every diagonal inside it; a polar zipper can fold when one
+  // ring has only three corners and the next has twelve irregular points.
+  while(polygon.length>3){
+    let best=-1,bestScore=Infinity,bestA=0,bestB=0,bestC=0;
+    for(let at=0;at<polygon.length;at++){
+      const ia=polygon[(at+polygon.length-1)%polygon.length],ib=polygon[at],ic=polygon[(at+1)%polygon.length];
+      const a=uv[ia],b=uv[ib],c=uv[ic],bx=b[0]-a[0],by=b[1]-a[1],cx=c[0]-a[0],cy=c[1]-a[1],det=bx*cy-by*cx;
+      if(det<=1e-12)continue;
+      const p=vertices[ia],q=vertices[ib],r=vertices[ic],ux=q[0]-p[0],uy=q[1]-p[1],uz=q[2]-p[2],vx=r[0]-p[0],vy=r[1]-p[1],vz=r[2]-p[2];
+      if((uy*vz-uz*vy)*-(center[0]+(p[0]+q[0]+r[0])/3)+(ux*vy-uy*vx)*-(center[2]+(p[2]+q[2]+r[2])/3)<=0)continue;
+      let occupied=false;
+      for(const index of polygon){
+        if(index===ia||index===ib||index===ic)continue;
+        const x=uv[index][0]-a[0],y=uv[index][1]-a[1],beta=(x*cy-y*cx)/det,gamma=(bx*y-by*x)/det;
+        if(beta>=-1e-12&&gamma>=-1e-12&&beta+gamma<=1+1e-12){occupied=true;break;}
+      }
+      if(occupied)continue;
+      const du=uv[ia][0]-uv[ic][0],dv=uv[ia][1]-uv[ic][1];
+      const score=du*du*metric[0]+2*du*dv*metric[1]+dv*dv*metric[2];
+      if(score<bestScore){best=at;bestScore=score;bestA=ia;bestB=ib;bestC=ic;}
+    }
+    if(best<0)throw new Error('Rock ledge sector cannot be triangulated');
+    // Prefer a short diagonal in the actual base plane. Including rock height
+    // in this metric would favor low outer points and leave one long wall fan.
+    faces.push([bestA,bestB,bestC]);polygon.splice(best,1);
+  }
+  faces.push([polygon[0],polygon[1],polygon[2]]);
+}
+function subdivideRockSurface(vertices,faces,vertexUV,surfaceKinds,center,grid,control,seed){
+  const {refined,rise,normal:baseNormal,basePoint,boundary,outsideCount}=control;
+  const fixed=new Set(),reference=new Map(),referenceNormals=new Map();
+  const edgeKey=(a,b)=>a<b?`${a}:${b}`:`${b}:${a}`;
+  for(let index=0;index<boundary.length;index++)fixed.add(edgeKey(boundary[index],boundary[(index+1)%boundary.length]));
+  let records=refined.faces.map((index,at)=>({index,detail:at>=outsideCount}));
+  for(const record of records)for(const index of faces[record.index])if(!reference.has(index)){
+    reference.set(index,vertices[index]);referenceNormals.set(index,[0,0,0]);
+  }
+  for(const record of records){
+    const face=faces[record.index],[a,b,c]=face.map(index=>reference.get(index));
+    const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2],n=[uy*vz-uz*vy,uz*vx-ux*vz,ux*vy-uy*vx];
+    for(const index of face){const normal=referenceNormals.get(index);for(let axis=0;axis<3;axis++)normal[axis]+=n[axis];}
+  }
+  for(const normal of referenceNormals.values()){const size=Math.hypot(...normal);for(let axis=0;axis<3;axis++)normal[axis]/=size;}
+  for(let level=0;level<2;level++){
+    // This cache belongs only to this construction level. Both incident
+    // triangles receive one shared point, including green transition splits.
+    const midpoints=new Map();
+    for(const record of records)if(record.detail){
+      const face=faces[record.index];
+      for(let edge=0;edge<3;edge++){
+        const a=face[edge],b=face[(edge+1)%3],key=edgeKey(a,b);if(fixed.has(key)||midpoints.has(key))continue;
+        const p=reference.get(a),q=reference.get(b),normalA=referenceNormals.get(a),normalB=referenceNormals.get(b);
+        const point=[(p[0]+q[0])/2,(p[1]+q[1])/2,(p[2]+q[2])/2],normal=[normalA[0]+normalB[0],normalA[1]+normalB[1],normalA[2]+normalB[2]],size=Math.hypot(...normal);
+        for(let axis=0;axis<3;axis++)normal[axis]/=size;
+        const index=vertices.length;vertices.push(point.slice());vertexUV.push([0,0]);surfaceKinds.push(0);
+        reference.set(index,point);referenceNormals.set(index,normal);midpoints.set(key,index);
+      }
+    }
+    const next=[];
+    function write(parent,triangles){
+      faces[parent.index]=triangles[0];next.push(parent);
+      for(let at=1;at<triangles.length;at++){const index=faces.length;faces.push(triangles[at]);next.push({index,detail:parent.detail});}
+    }
+    for(const record of records){
+      const face=faces[record.index],a=face[0],b=face[1],c=face[2];
+      const m=[midpoints.get(edgeKey(a,b)),midpoints.get(edgeKey(b,c)),midpoints.get(edgeKey(c,a))],count=m.filter(value=>value!==undefined).length;
+      if(count===0){next.push(record);continue;}
+      if(count===3){write(record,[[a,m[0],m[2]],[m[0],b,m[1]],[m[2],m[1],c],[m[0],m[1],m[2]]]);continue;}
+      if(count===1){
+        const edge=m.findIndex(value=>value!==undefined),u=face[edge],v=face[(edge+1)%3],w=face[(edge+2)%3];
+        write(record,[[u,m[edge],w],[m[edge],v,w]]);continue;
+      }
+      const missing=m.findIndex(value=>value===undefined),u=face[(missing+1)%3],v=face[(missing+2)%3],w=face[missing],uv=m[(missing+1)%3],vw=m[(missing+2)%3];
+      const pu=reference.get(u),pw=reference.get(w),quv=reference.get(uv),qvw=reference.get(vw);
+      const first=(pu[0]-qvw[0])**2+(pu[1]-qvw[1])**2+(pu[2]-qvw[2])**2,second=(pw[0]-quv[0])**2+(pw[1]-quv[1])**2+(pw[2]-quv[2])**2;
+      write(record,first<=second?[[uv,v,vw],[u,uv,vw],[u,vw,w]]:[[uv,v,vw],[u,uv,w],[uv,vw,w]]);
+    }
+    records=next;
+  }
+  const microSeed=hashSeed(`${seed}:rock-micro-fold-v1`),entries=[],referenceUV=new Map();
+  function project(point,out){
+    let angle=Math.atan2(center[2]+point[2],center[0]+point[0]);
+    angle+=Math.round(((grid.minAngle+grid.maxAngle)*.5-angle)/TAU)*TAU;
+    out[0]=(angle-grid.minAngle)/(grid.maxAngle-grid.minAngle)*(grid.columns-1);
+    out[1]=(center[1]+point[1]-grid.minY)/(grid.maxY-grid.minY)*(grid.rows-1);
+  }
+  for(const [index,point] of reference){
+    // Fixed macro vertices retain their original UVs. Reference areas and
+    // install() must use that same state, not a fresh atan2 approximation.
+    const baselineUV=index<TOP_X*TOP_Y?vertexUV[index]:[0,0];
+    if(index>=TOP_X*TOP_Y)project(point,baselineUV);
+    referenceUV.set(index,baselineUV);
+    if(index<TOP_X*TOP_Y)continue;
+    const normal=referenceNormals.get(index),wx=center[0]+point[0],wy=center[1]+point[1],wz=center[2]+point[2],radius=Math.hypot(wx,wz);
+    const lift=baseNormal[0]*(point[0]-basePoint[0])+baseNormal[1]*(point[1]-basePoint[1])+baseNormal[2]*(point[2]-basePoint[2]);
+    const height=lift/(-(baseNormal[0]*wx+baseNormal[2]*wz)/radius),rock=height>rise*.05;
+    const fade=rock?smooth(Math.max(0,Math.min(1,lift/32)))*smooth(Math.max(0,Math.min(1,(rise-height)/24))):0;
+    const field=noise(wx/12,wy/12+wz/26,microSeed)*.65+noise(wy/8,wz/16+wx/30,microSeed^0x1a27f6bd)*.35;
+    const displacement=8*Math.tanh(field*2.4)*fade;
+    vertices[index]=point.slice();vertexUV[index]=baselineUV.slice();
+    entries.push({index,point,delta:[normal[0]*displacement,normal[1]*displacement,normal[2]*displacement]});
+  }
+  const originalAreas=records.map(record=>{
+    const face=faces[record.index],a=referenceUV.get(face[0]),b=referenceUV.get(face[1]),c=referenceUV.get(face[2]);
+    return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+  });
+  function install(scale){
+    for(const entry of entries){
+      const point=vertices[entry.index];for(let axis=0;axis<3;axis++)point[axis]=entry.point[axis]+entry.delta[axis]*scale;
+      project(point,vertexUV[entry.index]);
+    }
+    for(let at=0;at<records.length;at++){
+      const face=faces[records[at].index],a=vertexUV[face[0]],b=vertexUV[face[1]],c=vertexUV[face[2]];
+      const area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+      if(area<originalAreas[at]*.10)return false;
+      const p=vertices[face[0]],q=vertices[face[1]],r=vertices[face[2]],ux=q[0]-p[0],uy=q[1]-p[1],uz=q[2]-p[2],vx=r[0]-p[0],vy=r[1]-p[1],vz=r[2]-p[2];
+      if((uy*vz-uz*vy)*-(center[0]+(p[0]+q[0]+r[0])/3)+(ux*vy-uy*vx)*-(center[2]+(p[2]+q[2]+r[2])/3)<=0)return false;
+    }
+    return true;
+  }
+  // One bounded geometric amplitude solve keeps thin projected triangles a
+  // radial graph. It changes neither topology nor the fixed outer boundary.
+  if(!install(1)){
+    let low=0,high=1;
+    for(let iteration=0;iteration<12;iteration++){const mid=(low+high)/2;if(install(mid))low=mid;else high=mid;}
+    if(!install(low))throw new Error('Rock microgeometry cannot retain its radial graph');
+  }
+  for(const entry of entries){
+    const point=vertices[entry.index],wx=center[0]+point[0],wz=center[2]+point[2];
+    const lift=baseNormal[0]*(point[0]-basePoint[0])+baseNormal[1]*(point[1]-basePoint[1])+baseNormal[2]*(point[2]-basePoint[2]);
+    const height=lift/(-(baseNormal[0]*wx+baseNormal[2]*wz)/Math.hypot(wx,wz));surfaceKinds[entry.index]=height>rise*.05?1:0;
+  }
+  refined.faces=records.map(record=>record.index);
+}
+function refineRockFaces(vertices,faces,vertexUV,surfaceKinds,center,inner,seed,grid){
+  const random=randomFromSeed(`${seed}:rock-terraces-v1`),candidates=[],selected=[],refined=[],controls=[];
+  for(let face=0;face<(TOP_X-1)*(TOP_Y-1)*2;face++){
+    const indices=faces[face],a=vertices[indices[0]],b=vertices[indices[1]],c=vertices[indices[2]];
+    const column=Math.floor(face/2)%(TOP_X-1),row=Math.floor(face/(2*(TOP_X-1)));
+    if(column<2||column>=TOP_X-3||row<2||row>=TOP_Y-3)continue;
+    let height=0,maximum=-Infinity;
+    for(const index of indices){const p=vertices[index],h=inner-Math.hypot(center[0]+p[0],center[2]+p[2]);height+=h/3;maximum=Math.max(maximum,h);}
+    if(height<120||maximum>850)continue;
+    const ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
+    const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx;
+    const px=center[0]+(a[0]+b[0]+c[0])/3,pz=center[2]+(a[2]+b[2]+c[2])/3;
+    const upright=-(nx*px+nz*pz)/(Math.hypot(nx,ny,nz)*Math.hypot(px,pz));
+    const slope=Math.sqrt(Math.max(0,1-upright*upright))/upright;
+    if(slope>=.12&&slope<=1.1)candidates.push({face,column,row,maximum});
+  }
+  for(let choice=0;choice<2&&candidates.length;choice++){
+    const start=Math.floor(random()*candidates.length);
+    for(let attempt=0;attempt<candidates.length;attempt++){
+      const candidate=candidates[(start+attempt)%candidates.length];
+      if(selected.some(item=>Math.abs(item.column-candidate.column)<2&&Math.abs(item.row-candidate.row)<2))continue;
+      selected.push(candidate);break;
+    }
+  }
+  for(const candidate of selected){
+    const base=faces[candidate.face].slice(),baseUV=base.map(index=>vertexUV[index]);
+    const a=vertices[base[0]],b=vertices[base[1]],c=vertices[base[2]];
+    const ab=b.map((n,axis)=>n-a[axis]),ac=c.map((n,axis)=>n-a[axis]);
+    const abLength=Math.hypot(...ab),acLength=Math.hypot(...ac),bcLength=Math.hypot(...b.map((n,axis)=>n-c[axis])),perimeter=abLength+acLength+bcLength;
+    const n=[ab[1]*ac[2]-ab[2]*ac[1],ab[2]*ac[0]-ab[0]*ac[2],ab[0]*ac[1]-ab[1]*ac[0]],area2=Math.hypot(...n);
+    const e1=ab.map(value=>value/abLength),unit=n.map(value=>value/area2);
+    const e2=[unit[1]*e1[2]-unit[2]*e1[1],unit[2]*e1[0]-unit[0]*e1[2],unit[0]*e1[1]-unit[1]*e1[0]];
+    // The incenter gives the largest safe physical footprint on an elongated
+    // triangle. The axes below are scene units, not fractions of a 2km face.
+    const origin=a.map((value,axis)=>(value*bcLength+b[axis]*acLength+c[axis]*abLength)/perimeter);
+    const plane=base.map(index=>{const p=vertices[index].map((value,axis)=>value-origin[axis]);return[p[0]*e1[0]+p[1]*e1[1]+p[2]*e1[2],p[0]*e2[0]+p[1]*e2[1]+p[2]*e2[2]];});
+    const angles=plane.map(p=>Math.atan2(p[1],p[0]));
+    for(let index=1;index<3;index++)while(angles[index]<=angles[index-1])angles[index]+=TAU;
+    angles.push(angles[0]+TAU);
+    const inradius=area2/perimeter,major=Math.min(60+random()*60,inradius*.85),minor=major*(.70+random()*.25);
+    const rise=50+random()*70,rings=[],shapePoints=[];
+    // Retain the previous orientation draw so all existing point/footprint
+    // streams remain stable when only the strata height recipe changes.
+    random();const fracture=random()*TAU;
+    const worldX=center[0]+origin[0],worldZ=center[2]+origin[2],worldRadius=Math.hypot(worldX,worldZ);
+    const downX=(e1[0]*worldX+e1[2]*worldZ)/worldRadius,downY=(e2[0]*worldX+e2[2]*worldZ)/worldRadius,dip=Math.atan2(downY,downX);
+    const alongExtent=Math.hypot(major*Math.cos(dip-fracture),minor*Math.sin(dip-fracture));
+    const acrossExtent=Math.hypot(major*Math.sin(dip-fracture),minor*Math.cos(dip-fracture));
+    let cutDirection=angles[0];
+    for(let corner=1;corner<3;corner++)if(Math.cos(angles[corner]-fracture)>Math.cos(cutDirection-fracture))cutDirection=angles[corner];
+    const ax=plane[0][0],ay=plane[0][1],bx=plane[1][0]-ax,by=plane[1][1]-ay,cx=plane[2][0]-ax,cy=plane[2][1]-ay,det=bx*cy-by*cx;
+    const ub=baseUV[1][0]-baseUV[0][0],vb=baseUV[1][1]-baseUV[0][1],uc=baseUV[2][0]-baseUV[0][0],vc=baseUV[2][1]-baseUV[0][1],uvDet=ub*vc-vb*uc;
+    const xu=(bx*vc-cx*vb)/uvDet,yu=(by*vc-cy*vb)/uvDet,xv=(cx*ub-bx*uc)/uvDet,yv=(cy*ub-by*uc)/uvDet;
+    const metric=[xu*xu+yu*yu,xu*xv+yu*yv,xv*xv+yv*yv];
+    function writePoint(index,x,y,h){
+      const beta=((x-ax)*cy-(y-ay)*cx)/det,gamma=(bx*(y-ay)-by*(x-ax))/det,weights=[1-beta-gamma,beta,gamma];
+      const p=[0,0,0],uv=[0,0];
+      for(let corner=0;corner<3;corner++){
+        for(let axis=0;axis<3;axis++)p[axis]+=vertices[base[corner]][axis]*weights[corner];
+        uv[0]+=baseUV[corner][0]*weights[corner];uv[1]+=baseUV[corner][1]*weights[corner];
+      }
+      const radial=Math.hypot(center[0]+p[0],center[2]+p[2]);
+      p[0]-=(center[0]+p[0])/radial*h;p[2]-=(center[2]+p[2])/radial*h;
+      // Choose coarse ears in the same physical cylindrical chart used by
+      // the final mesh and sampler. Reprojecting only after triangulation can
+      // reverse a very thin natural-transition ear even at zero roughness.
+      let angle=Math.atan2(center[2]+p[2],center[0]+p[0]);
+      angle+=Math.round(((grid.minAngle+grid.maxAngle)*.5-angle)/TAU)*TAU;
+      uv[0]=(angle-grid.minAngle)/(grid.maxAngle-grid.minAngle)*(grid.columns-1);
+      uv[1]=(center[1]+p[1]-grid.minY)/(grid.maxY-grid.minY)*(grid.rows-1);
+      // Material and vegetation consume the same actual displacement: the
+      // unraised rear and its low transition remain natural slope, not a gray
+      // rock ring painted over a geometrically open scarp.
+      vertices[index]=p;vertexUV[index]=uv;surfaceKinds[index]=h>rise*.05?1:0;
+    }
+    function addPoint(x,y,h){
+      const index=vertices.length;vertices.push(null);vertexUV.push(null);surfaceKinds.push(0);
+      writePoint(index,x,y,h);shapePoints.push({index,x,y,h});return index;
+    }
+    function fractureHeight(x,y){
+      const forward=(x*Math.cos(fracture)+y*Math.sin(fracture))/major;
+      const along=(x*Math.cos(dip)+y*Math.sin(dip))/alongExtent,across=(-x*Math.sin(dip)+y*Math.cos(dip))/acrossExtent;
+      // An inclined sheet follows the existing slope's downhill direction.
+      // Its high and low ends remain distinct instead of saturating into a
+      // nearly level roof. This is an artistic strata shape, not geology.
+      const front=smooth(Math.max(0,Math.min(1,(forward+.25)/.55)));
+      const stratum=Math.max(0,.64-.38*along+.14*across);
+      // This ray is shared by all three control rings. Its zero-height cut
+      // therefore reaches the actual front edge, rather than being missed
+      // between sparse samples or bridged by a copied inner-wall height.
+      const fault=(-x*Math.sin(cutDirection)+y*Math.cos(cutDirection))/minor;
+      const through=Math.min(1,Math.abs(fault)/.14);
+      const secondary=.35+.65*Math.min(1,Math.abs(fault-.34)/.10);
+      return rise*front*stratum*through*secondary*(fault>0?.68:1);
+    }
+    for(const [count,lowRadius,highRadius] of [[24,.90,1.0],[15,.68,.68],[9,.18,.43]]){
+      const indices=[],coordinates=[],perSector=count/3;
+      for(let index=0;index<count;index++){
+        const sector=Math.floor(index/perSector),within=index%perSector;
+        const fraction=(within+(within===0?0:(random()-.5)*.48))/perSector;
+        const angle=angles[sector]+(angles[sector+1]-angles[sector])*fraction;
+        // Physical sectors share the real base-corner directions. Equally
+        // spaced 120-degree sectors would cross on a long, thin base face.
+        const wave=.5+.30*Math.cos(angle-fracture+count*.31)+.2*(random()*2-1);
+        const ellipse=major*minor/Math.hypot(minor*Math.cos(angle-fracture),major*Math.sin(angle-fracture));
+        let radius=ellipse*(lowRadius+(highRadius-lowRadius)*wave);
+        const frontInset=count===9&&Math.cos(angle-fracture)>.4&&Math.sin(angle-fracture)<.5;
+        if(frontInset){
+          // Add spatial samples near only one front fragment. All heights
+          // still come from the inclined strata/cut field, never a copied
+          // wall height that would manufacture an enclosing shelf.
+          const wall=rings[1],dx=Math.cos(angle),dy=Math.sin(angle);
+          let found=false;
+          for(let edge=0;edge<wall.coordinates.length;edge++){
+            const a=wall.coordinates[edge],b=wall.coordinates[(edge+1)%wall.coordinates.length],ex=b[0]-a[0],ey=b[1]-a[1],denominator=dx*ey-dy*ex;
+            if(Math.abs(denominator)<1e-12)continue;
+            const distance=(a[0]*ey-a[1]*ex)/denominator,along=(a[0]*dy-a[1]*dx)/denominator;
+            if(distance<=0||along< -1e-10||along>1+1e-10)continue;
+            radius=distance-Math.min(5+10*wave,distance*.35);
+            found=true;break;
+          }
+          if(!found)throw new Error('Rock ledge ray does not meet its enclosing wall');
+        }
+        const x=Math.cos(angle)*radius,y=Math.sin(angle)*radius;
+        // Retain point-stream consumption so the second site's footprint
+        // keeps its previous seed layout while the landform recipe changes.
+        random();
+        // The outer twenty-four points stay on the original slope and retain its
+        // natural material. Only the compact interior is raised and bare rock.
+        const h=count===24?0:fractureHeight(x,y);
+        indices.push(addPoint(x,y,h));coordinates.push([x,y]);
+      }
+      rings.push({indices,coordinates});
+    }
+    const peak=addPoint(0,0,fractureHeight(0,0));
+    // Keep the established per-site rise while changing the main plane:
+    // normalize actual control heights once, without a clipped flat summit.
+    const heightScale=rise/Math.max(...shapePoints.map(point=>point.h));
+    for(const point of shapePoints)writePoint(point.index,point.x,point.y,point.h*heightScale);
+    const localFaces=[];
+    let outer={indices:base};
+    for(const ring of rings){
+      const outside=outer.indices.length/3,inside=ring.indices.length/3;
+      for(let sector=0;sector<3;sector++){
+        const polygon=[];
+        for(let at=0;at<=outside;at++)polygon.push(outer.indices[(sector*outside+at)%outer.indices.length]);
+        for(let at=0;at<=inside;at++)polygon.push(ring.indices[((sector+1)*inside-at)%ring.indices.length]);
+        triangulateRockSector(polygon,vertexUV,localFaces,metric,vertices,center);
+      }
+      outer=ring;
+    }
+    for(let index=0;index<outer.indices.length;index++)localFaces.push([outer.indices[index],outer.indices[(index+1)%outer.indices.length],peak]);
+    const actual=[candidate.face];faces[candidate.face]=localFaces[0];
+    for(let index=1;index<localFaces.length;index++){actual.push(faces.length);faces.push(localFaces[index]);}
+    const record={face:candidate.face,base,faces:actual};refined.push(record);
+    controls.push({refined:record,rise,normal:unit,basePoint:a,boundary:rings[0].indices,outsideCount:base.length+rings[0].indices.length});
+  }
+  for(let index=0;index<controls.length;index++)subdivideRockSurface(vertices,faces,vertexUV,surfaceKinds,center,grid,controls[index],`${seed}:${index}`);
+  return refined;
 }
 function meshPatch({inner,angle,minAngle,maxAngle,minY,maxY,sources,depth,seed}){
   const span=maxAngle-minAngle,step=span/(TOP_X-1),baseStep=span/(BASE_X-1);
@@ -108,11 +404,16 @@ function meshPatch({inner,angle,minAngle,maxAngle,minY,maxY,sources,depth,seed})
     faces.push([a,c,b],[b,c,d]);
   }
   const upper=perimeter(TOP_X,TOP_Y),lower=perimeter(BASE_X,BASE_Y,baseOffset);
+  let upperAt=0;
   for(let edge=0;edge<lower.length;edge++){
-    const bottom=lower[edge],next=lower[(edge+1)%lower.length];
-    for(let k=0;k<4;k++)faces.push([upper[(edge*4+k+1)%upper.length],upper[edge*4+k],bottom]);
-    faces.push([upper[(edge*4+4)%upper.length],bottom,next]);
+    const bottom=lower[edge],next=lower[(edge+1)%lower.length],count=edge===BASE_X-1||edge===lower.length-1?TOP_Y-1:4;
+    for(let k=0;k<count;k++)faces.push([upper[(upperAt+k+1)%upper.length],upper[(upperAt+k)%upper.length],bottom]);
+    faces.push([upper[(upperAt+count)%upper.length],bottom,next]);upperAt+=count;
   }
+  const vertexUV=vertices.map((_,index)=>index<TOP_X*TOP_Y?[index%TOP_X,Math.floor(index/TOP_X)]:null);
+  const surfaceKinds=vertices.map(()=>0);
+  const topGrid={columns:TOP_X,rows:TOP_Y,minAngle,maxAngle,minY,maxY,innerRadius:inner};
+  const refinedFaces=refineRockFaces(vertices,faces,vertexUV,surfaceKinds,center,inner,seed,topGrid);
   const normals=vertices.map(()=>[0,0,0]);
   for(const face of faces){
     const [a,b,c]=face.map(index=>vertices[index]),ux=b[0]-a[0],uy=b[1]-a[1],uz=b[2]-a[2],vx=c[0]-a[0],vy=c[1]-a[1],vz=c[2]-a[2];
@@ -120,13 +421,13 @@ function meshPatch({inner,angle,minAngle,maxAngle,minY,maxY,sources,depth,seed})
     for(const index of face)for(let axis=0;axis<3;axis++)normals[index][axis]+=n[axis];
   }
   for(const normal of normals){const size=Math.hypot(...normal);for(let axis=0;axis<3;axis++)normal[axis]/=size;}
-  const topGrid={columns:TOP_X,rows:TOP_Y,minAngle,maxAngle,minY,maxY,innerRadius:inner};
-  return buildTerrainMesh({center,radius:Math.max(...vertices.map(v=>Math.hypot(...v))),vertices,faces,normals,topGrid});
+  return buildTerrainMesh({center,radius:Math.max(...vertices.map(v=>Math.hypot(...v))),vertices,faces,normals,topGrid,vertexUV,refinedFaces,surfaceKinds});
 }
 
-/** Static continuous 33x17 landscapes with curved 9x5 buried bases. Every
- * patch has exactly 606 vertices / 1208 outward triangles. CPU and GPU share
- * that closed mesh and its sole mesh-terrain BVH; normals affect lighting only.
+/** Static 33x17 landscapes, curved 9x2 buried bases and up to two inset
+ * rock surfaces with two conforming microgeometry levels. Patches remain
+ * within 2048 vertices / 4096 triangles. CPU
+ * and GPU share one closed mesh/BVH; no overlapping additional rock shells.
  */
 export function createRingHabitat({radius,halfWidth,thickness,phase,broken,parts,theme,seed}){
   if(![radius,halfWidth,thickness,phase].every(Number.isFinite)||radius<=0||halfWidth<=0||halfWidth>=1||thickness<=0||thickness>=1/1.45||typeof broken!=='boolean')throw new RangeError('Invalid ring habitat cross section');

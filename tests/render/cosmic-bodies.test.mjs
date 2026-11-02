@@ -1,4 +1,4 @@
-import {RING_HABITAT_ECOLOGY} from '../../src/ring-habitat.js';
+import {createRingHabitat,RING_HABITAT_ECOLOGY} from '../../src/ring-habitat.js';
 import {buildTerrainMesh} from '../../src/mesh-terrain.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,9 +6,21 @@ import * as THREE from 'three';
 import { createCosmicBodies } from '../../src/render/cosmic-bodies.js';
 import {cosmicRingParts} from '../../src/cosmic-bodies.js';
 import {createRingSurfaceLattice} from '../../src/ring-surface-lattice.js';
+import {NebulaRenderPass} from '../../src/render/nebula-render-pass.js';
 
 const frame = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-function fixture(kind = 'ring') {
+const SUPPORT_ROW_OFFSET=64*4;
+// Independent retained oracle for the former uniform support sphere. Tests
+// check both its geometric enclosure and its exact former float32 upload.
+function originalSectionSupport(part,bodyRadius){
+  const outer=part.surfaceLattice?.outerRadius??part.outerRadius;
+  const middleY=(part.minY+part.maxY)*.5,halfHeight=(part.maxY-part.minY)*.5;
+  if(part.gapHalfAngle<=Math.PI*.5)return[0,middleY/bodyRadius,0,Math.hypot(outer,halfHeight)/bodyRadius];
+  const angle=part.gapCenter+Math.PI,halfAngle=Math.PI-part.gapHalfAngle,middleRadius=(part.innerRadius+outer)*.5;
+  const radialReach=(outer-part.innerRadius)*.5+outer*(1-Math.cos(halfAngle)),tangentReach=outer*Math.sin(halfAngle);
+  return[Math.cos(angle)*middleRadius/bodyRadius,middleY/bodyRadius,Math.sin(angle)*middleRadius/bodyRadius,Math.hypot(radialReach,tangentReach,halfHeight)/bodyRadius];
+}
+function fixture(kind = 'ring', options) {
   const body = { id: 'physical-fixture', kind, radius: 1000000, halfWidth: .02, thickness: .0005, phase: .3,
     center: [2000000, 30000, -4000000], frame, light: [.5, .4, -.8], tint: [.5, .58, .64],
     shape: kind === 'ring' ? { type: 'compound', parts: [
@@ -17,8 +29,68 @@ function fixture(kind = 'ring') {
     ] } : { type: 'sphere', radius: 1000000 } };
   const camera = new THREE.PerspectiveCamera(55, 1.7, .5, 220000);
   camera.position.set(1300, -100, 12000);camera.lookAt(1200000, 80000, -1000000);camera.updateMatrixWorld();
-  const group = createCosmicBodies();
+  const group = createCosmicBodies(options);
   return { group, body, camera, update: () => group.userData.update({ body, camera, viewportHeight: 720, pixelRatio: 1.25 }) };
+}
+
+// API/state probe only: it records real pass/material routing without compiling
+// shaders or claiming that an MRT, optical integral or history pixel rendered.
+class OpticalRendererProbe {
+  constructor() {
+    this.capabilities = { isWebGL2: true, reversedDepthBuffer: false, maxTextureSize: 16384 };
+    this.extensions = { has: () => true };this.xr = { enabled: true };
+    this.autoClear = true;this.autoClearColor = true;this.autoClearDepth = true;this.autoClearStencil = true;
+    this.target = null;this.face = 0;this.mip = 0;this.color = new THREE.Color(.2, .3, .4);this.alpha = .7;
+    this.screenViewport = new THREE.Vector4(2, 3, 64, 32);this.viewport = this.screenViewport.clone();
+    this.screenScissor = new THREE.Vector4(4, 5, 32, 16);this.scissor = this.screenScissor.clone();this.scissorTest = true;
+    this.state = { viewport: value => this.viewport.copy(value), scissor: value => this.scissor.copy(value), setScissorTest: value => { this.scissorTest=value; } };this.draws = [];this.copies = [];this.onRender = null;
+  }
+  getRenderTarget() { return this.target; }
+  getActiveCubeFace() { return this.face; }
+  getActiveMipmapLevel() { return this.mip; }
+  getClearColor(out) { return out.copy(this.color); }
+  getClearAlpha() { return this.alpha; }
+  getCurrentViewport(out) { return out.copy(this.viewport); }
+  getViewport(out) { return out.copy(this.screenViewport); }
+  setViewport(value) { this.screenViewport.copy(value);if (!this.target) this.viewport.copy(value); }
+  getContext() { return { SCISSOR_BOX: 0, SCISSOR_TEST: 1, getParameter: () => this.scissor.toArray(), isEnabled: () => this.scissorTest }; }
+  getScissor(out) { return out.copy(this.screenScissor); }
+  getScissorTest() { return this.scissorTest; }
+  setScissor(value) { this.screenScissor.copy(value);if (!this.target) this.scissor.copy(value); }
+  setScissorTest(value) { this.scissorTest = value; }
+  setClearColor(value, alpha = this.alpha) { this.color.set(value);this.alpha = alpha; }
+  setClearAlpha(value) { this.alpha = value; }
+  setRenderTarget(target, face = 0, mip = 0) {
+    this.target = target;this.face = face;this.mip = mip;this.viewport.copy(target ? target.viewport : this.screenViewport);
+    this.scissor.copy(target ? target.scissor : this.screenScissor);
+  }
+  initRenderTarget() {}
+  copyTextureToTexture(source, destination) { this.copies.push([source, destination]); }
+  clear() {}
+  render(scene, camera) {
+    const visible = [];
+    scene.traverseVisible(object => {
+      if (!object.material || !object.layers.test(camera.layers)) return;
+      for (const material of Array.isArray(object.material) ? object.material : [object.material]) if (material.visible) visible.push({ object, material });
+    });
+    const draw = { scene, target: this.target, visible };this.draws.push(draw);if (this.onRender) this.onRender(draw);
+  }
+  snapshot() {
+    return { target: this.target, face: this.face, mip: this.mip, color: this.color.toArray(), alpha: this.alpha, autoClear: this.autoClear,
+      xr: this.xr.enabled, viewport: this.viewport.toArray(), scissor: this.scissor.toArray(), scissorTest: this.scissorTest };
+  }
+}
+function opticalFixture(options) {
+  const camera = new THREE.PerspectiveCamera(55, 1.7, .5, 220000), group = createCosmicBodies(options), scene = new THREE.Scene();scene.add(group);
+  const makeRing = (id, distance) => {
+    const body = { id, kind: 'ring', radius: 1000000, halfWidth: .02, thickness: .0005, phase: .3, broken: false,
+      center: [0, 0, -distance], frame, light: [.5, .4, -.8], tint: [.5, .58, .64] };
+    body.shape = { type: 'compound', parts: cosmicRingParts(body) };return body;
+  };
+  const near = makeRing('near-habitat', 2000000), remote = makeRing('remote-habitat', 4000000);
+  const gas = { ...near, id: 'closer-gas', kind: 'gas-giant', center: [0, 0, -1500000], ringed: true, shape: { type: 'sphere', radius: 1000000 } };
+  const update = bodies => group.userData.update({ bodies, camera, viewportHeight: 32 });
+  return { camera, group, scene, near, remote, gas, update, renderer: new OpticalRendererProbe() };
 }
 
 test('physical solids carry the catalogue bounds and every independent breach into the shader', () => {
@@ -156,6 +228,180 @@ test('dispose releases each owned GPU resource once and retains borrowed texture
   texture.dispose();
 });
 
+test('optional habitat material bundle reaches every actual slot while maps remain borrowed on disposal',()=>{
+  const maps={rockColor:new THREE.Texture(),rockNormal:new THREE.Texture(),groundColor:new THREE.Texture(),groundNormal:new THREE.Texture()};
+  const expectedRockMean=[.2,.3,1],expectedGroundMean=[.14,.11,.09];
+  const bundle=Object.freeze({...maps,rockTileSize:4,groundTileSize:6,rockColorMean:[...expectedRockMean],groundColorMean:[...expectedGroundMean]});
+  const {group,body,camera}=fixture('ring',{habitatMaterials:bundle});
+  const disposal={rockColor:0,rockNormal:0,groundColor:0,groundNormal:0,geometry:0,materials:0,metadata:0,terrain:0};
+  for(const key of Object.keys(maps))maps[key].addEventListener('dispose',()=>disposal[key]++);
+  try{
+    const second={...body,id:'second-habitat-material-slot',center:[1000000,0,-4000000]};
+    group.userData.update({bodies:[body,second],camera,viewportHeight:720});
+    assert.equal(group.children.length,4);
+    group.children[0].geometry.addEventListener('dispose',()=>disposal.geometry++);
+    const bindings={uHabitatRockColor:'rockColor',uHabitatRockNormal:'rockNormal',uHabitatGroundColor:'groundColor',uHabitatGroundNormal:'groundNormal'};
+    for(let slot=0;slot<2;slot++){
+      const solid=group.children[slot*2],overlay=group.children[slot*2+1],air=solid.children[0],u=solid.material.uniforms;
+      assert.equal(u.uHasHabitatMaterials.value,true);
+      assert.deepEqual(u.uHabitatMaterialTileSize.value.toArray(),[4,6]);
+      assert.ok(u.uHabitatRockColorMean.value instanceof THREE.Vector3);
+      assert.ok(u.uHabitatGroundColorMean.value instanceof THREE.Vector3);
+      assert.deepEqual(u.uHabitatRockColorMean.value.toArray(),expectedRockMean);
+      assert.deepEqual(u.uHabitatGroundColorMean.value.toArray(),expectedGroundMean);
+      assert.notEqual(u.uHabitatRockColorMean.value,u.uHabitatGroundColorMean.value);
+      for(const [name,key]of Object.entries(bindings)){
+        assert.equal(u[name].value,maps[key]);
+        assert.equal(maps[key].version,0,'borrowing must not change the caller texture upload state');
+      }
+      for(const mesh of [solid,overlay,air]){
+        assert.equal(mesh.material.uniforms,u);
+        mesh.material.addEventListener('dispose',()=>disposal.materials++);
+      }
+      u.uRingLattices.value.addEventListener('dispose',()=>disposal.metadata++);
+      u.uHabitatTerrain.value.addEventListener('dispose',()=>disposal.terrain++);
+    }
+    const first=group.children[0].material.uniforms,secondUniforms=group.children[2].material.uniforms;
+    assert.notEqual(first.uHabitatRockColorMean.value,secondUniforms.uHabitatRockColorMean.value);
+    assert.notEqual(first.uHabitatGroundColorMean.value,secondUniforms.uHabitatGroundColorMean.value);
+    bundle.rockColorMean[0]=.9;bundle.groundColorMean[1]=.8;
+    for(const u of [first,secondUniforms]){
+      assert.deepEqual(u.uHabitatRockColorMean.value.toArray(),expectedRockMean,'slot means copy the caller array');
+      assert.deepEqual(u.uHabitatGroundColorMean.value.toArray(),expectedGroundMean,'slot means copy the caller array');
+    }
+    first.uHabitatRockColorMean.value.x=.5;first.uHabitatGroundColorMean.value.y=.5;
+    assert.deepEqual(secondUniforms.uHabitatRockColorMean.value.toArray(),expectedRockMean,'slot vectors do not alias each other');
+    assert.deepEqual(secondUniforms.uHabitatGroundColorMean.value.toArray(),expectedGroundMean,'slot vectors do not alias each other');
+    group.userData.dispose();group.userData.dispose();
+    assert.equal(disposal.geometry,1);assert.equal(disposal.materials,6);
+    assert.equal(disposal.metadata,2);assert.equal(disposal.terrain,2);
+    for(const key of Object.keys(maps))assert.equal(disposal[key],0,`${key} belongs to the embedding app`);
+    assert.equal(group.children.length,0);
+  }finally{
+    group.userData.dispose();
+    for(const texture of Object.values(maps))texture.dispose();
+  }
+  for(const key of Object.keys(maps))assert.equal(disposal[key],1,'the embedding owner can still release each borrowed map exactly once');
+});
+
+test('omitted, null and undefined habitat bundles retain the disabled procedural program state',()=>{
+  for(const options of [undefined,{habitatMaterials:null},{habitatMaterials:undefined}]){
+    const {group,update}=fixture('ring',options);
+    try{
+      update();const solid=group.children[0],u=solid.material.uniforms;
+      assert.equal(u.uHasHabitatMaterials.value,false);
+      for(const name of ['uHabitatRockColor','uHabitatRockNormal','uHabitatGroundColor','uHabitatGroundNormal'])assert.equal(u[name].value,null);
+      assert.deepEqual(u.uHabitatMaterialTileSize.value.toArray(),[1,1]);
+      assert.deepEqual(u.uHabitatRockColorMean.value.toArray(),[1,1,1]);
+      assert.deepEqual(u.uHabitatGroundColorMean.value.toArray(),[1,1,1]);
+      assert.equal(solid.children[0].material.uniforms,u);
+      update();assert.equal(u.uHasHabitatMaterials.value,false);
+    }finally{group.userData.dispose();}
+  }
+});
+
+test('habitat material factory rejects incomplete textures, invalid world tiles and invalid linear RGB means at entry',()=>{
+  const maps={rockColor:new THREE.Texture(),rockNormal:new THREE.Texture(),groundColor:new THREE.Texture(),groundNormal:new THREE.Texture()};
+  const valid={...maps,rockTileSize:4,groundTileSize:6,rockColorMean:[.2,.3,.4],groundColorMean:[.14,.11,.09]};
+  try{
+    for(const key of Object.keys(maps))for(const invalid of [undefined,null,{},0]){
+      assert.throws(()=>createCosmicBodies({habitatMaterials:{...valid,[key]:invalid}}),TypeError);
+    }
+    for(const key of ['rockTileSize','groundTileSize'])for(const invalid of [0,-1,NaN,Infinity,-Infinity,undefined,'4']){
+      assert.throws(()=>createCosmicBodies({habitatMaterials:{...valid,[key]:invalid}}),RangeError);
+    }
+    for(const key of ['rockColorMean','groundColorMean'])for(const invalid of [undefined,null,[],[.2,.3],[.2,.3,.4,.5],
+      [.2,0,.3],[.2,-.1,.3],[.2,NaN,.3],[.2,Infinity,.3],[.2,-Infinity,.3],[.2,1.01,.3],[.2,undefined,.3],new Float32Array([.2,.3,.4])]){
+      assert.throws(()=>createCosmicBodies({habitatMaterials:{...valid,[key]:invalid}}),RangeError);
+    }
+    assert.throws(()=>createCosmicBodies({habitatMaterials:{}}),TypeError);
+  }finally{for(const texture of Object.values(maps))texture.dispose();}
+});
+
+test('borrowed foliage atlas reaches two visible vegetation slots with independent UVs and owned draw cleanup',()=>{
+  const color=new THREE.Texture({width:1024,height:512}),alpha=new THREE.Texture({width:1024,height:512}),expectedUV=[0,.25,1,.75];
+  const bundle=Object.freeze({color,alpha,uvRect:[...expectedUV]});
+  const options={radius:900000,halfWidth:.022,thickness:.0005,phase:1.3,broken:false,theme:'silver-dust',seed:'habitat-vegetation-fixture'};
+  const parts=cosmicRingParts(options),habitat=createRingHabitat({...options,parts}),inner=parts[0].innerRadius;
+  const body={...options,id:'foliage-material-slot',kind:'ring',frame,center:[0,0,0],light:[.4,.8,.2],tint:[.5,.58,.64],
+    shape:{type:'compound',parts,terrainGroups:habitat.terrainGroups},habitat:{climate:habitat.climate,ecology:habitat.ecology}};
+  let selected=false;
+  for(const patch of habitat.terrainGroups){
+    for(let i=0;i<patch.topGrid.columns*patch.topGrid.rows;i++){
+      const p=patch.vertices[i],x=p[0]+patch.center[0],y=p[1]+patch.center[1],z=p[2]+patch.center[2],r=Math.hypot(x,z),h=inner-r,n=patch.normals[i];
+      if(h>100&&h<500&&-(n[0]*x+n[2]*z)/r>.94){
+        body.center=[-x*(1-120/r),-y,-z*(1-120/r)];selected=true;break;
+      }
+    }
+    if(selected)break;
+  }
+  assert.ok(selected,'a retained low mountain shoulder actually activates nearby vegetation');
+  const group=createCosmicBodies({foliageMaterial:bundle}),camera=new THREE.PerspectiveCamera(65,1.6,.5,220000);
+  const disposal={color:0,alpha:0,geometry:0,materials:0};
+  color.addEventListener('dispose',()=>disposal.color++);alpha.addEventListener('dispose',()=>disposal.alpha++);
+  try{
+    group.userData.update({bodies:[body,{...body,id:'second-foliage-material-slot',center:[...body.center]}],camera,viewportHeight:1000,pixelRatio:1});
+    assert.equal(group.children.length,4);
+    const slots=[];
+    for(let slot=0;slot<2;slot++){
+      const opaque=group.children[slot*2],vegetation=opaque.children[1],u=vegetation.userData.foliageUniforms;
+      assert.equal(vegetation.visible,true);assert.equal(vegetation.children.length,3);
+      assert.ok(vegetation.userData.stats.instances>0);
+      assert.equal(u.uHasHabitatFoliage.value,true);assert.equal(u.uHabitatFoliageColor.value,color);assert.equal(u.uHabitatFoliageAlpha.value,alpha);
+      assert.ok(u.uHabitatFoliageUV.value instanceof THREE.Vector4);assert.deepEqual(u.uHabitatFoliageUV.value.toArray(),expectedUV);
+      assert.equal(opaque.material.uniforms.uHasHabitatFoliage,undefined,'tree samplers belong to the vegetation owner');
+      for(const mesh of vegetation.children){
+        for(const name of ['uHasHabitatFoliage','uHabitatFoliageColor','uHabitatFoliageAlpha','uHabitatFoliageUV'])assert.equal(mesh.material.uniforms[name],u[name]);
+        mesh.geometry.addEventListener('dispose',()=>disposal.geometry++);mesh.material.addEventListener('dispose',()=>disposal.materials++);
+      }
+      slots.push(u);
+    }
+    assert.notEqual(slots[0].uHabitatFoliageUV.value,slots[1].uHabitatFoliageUV.value);
+    bundle.uvRect[0]=.125;bundle.uvRect[1]=.375;
+    for(const u of slots)assert.deepEqual(u.uHabitatFoliageUV.value.toArray(),expectedUV,'caller arrays are copied into slot-owned UV vectors');
+    slots[0].uHabitatFoliageUV.value.x=.2;
+    assert.deepEqual(slots[1].uHabitatFoliageUV.value.toArray(),expectedUV);
+    assert.equal(color.version,0);assert.equal(alpha.version,0,'borrowing does not alter texture upload state');
+    group.userData.dispose();group.userData.dispose();
+    assert.equal(disposal.geometry,6);assert.equal(disposal.materials,6);
+    assert.equal(disposal.color,0);assert.equal(disposal.alpha,0);
+  }finally{group.userData.dispose();color.dispose();alpha.dispose();}
+  assert.equal(disposal.color,1);assert.equal(disposal.alpha,1,'the app remains the atlas owner');
+});
+
+test('omitted, null and undefined foliage bundles keep procedural vegetation enabled without atlas samplers',()=>{
+  for(const options of [undefined,{foliageMaterial:null},{foliageMaterial:undefined}]){
+    const {group,update}=fixture('ring',options);
+    try{
+      update();const u=group.children[0].children[1].userData.foliageUniforms;
+      assert.equal(u.uHasHabitatFoliage.value,false);
+      assert.equal(u.uHabitatFoliageColor.value,null);assert.equal(u.uHabitatFoliageAlpha.value,null);
+      assert.deepEqual(u.uHabitatFoliageUV.value.toArray(),[0,0,1,1]);
+    }finally{group.userData.dispose();}
+  }
+});
+
+test('foliage bundle rejects missing textures, unloaded dimensions and invalid UV rectangles before allocation',()=>{
+  const loadedImage={width:1024,height:512};
+  const color=new THREE.Texture(loadedImage),alpha=new THREE.Texture({width:1024,height:512}),valid={color,alpha,uvRect:[0,0,1,1]};
+  try{
+    for(const key of ['color','alpha'])for(const invalid of [undefined,null,{},1])
+      assert.throws(()=>createCosmicBodies({foliageMaterial:{...valid,[key]:invalid}}),TypeError);
+    for(const image of [null,{}, {width:0,height:512},{width:-1,height:512},{width:Infinity,height:512},{width:'1024',height:512},
+      {width:1024},{height:512},{width:1024,height:0},{width:1024,height:NaN},{width:1024,height:Infinity}]){
+      color.image=image;
+      assert.throws(()=>createCosmicBodies({foliageMaterial:valid}),{name:'RangeError',message:/loaded dimensions/});
+    }
+    color.image=null;
+    assert.throws(()=>createCosmicBodies({foliageMaterial:{...valid,alpha:null}}),TypeError,'missing textures are rejected before image dimensions');
+    color.image=loadedImage;
+    for(const uvRect of [undefined,null,[],[0,0,1],[0,0,1,1,0],[0,0,NaN,1],[0,0,Infinity,1],[0,0,-Infinity,1],
+      [-.1,0,1,1],[0,0,1.1,1],[.8,0,.2,1],[0,.8,1,.2],[.5,0,.5,1],[0,.5,1,.5],[0,undefined,1,1],new Float32Array([0,0,1,1])])
+      assert.throws(()=>createCosmicBodies({foliageMaterial:{...valid,uvRect}}),{name:'RangeError',message:/UV rectangle/});
+    assert.throws(()=>createCosmicBodies({foliageMaterial:{}}),TypeError);
+  }finally{color.dispose();alpha.dispose();}
+});
+
 test('ring metadata preserves CPU admitted columns when the rounded gap would admit an extra plate', () => {
   const { group, body, update } = fixture();
   Object.assign(body, { radius: 624409.496, halfWidth: .022913999999999997, thickness: .0006649399999999995, phase: 2.4406114 });
@@ -168,7 +414,8 @@ test('ring metadata preserves CPU admitted columns when the rounded gap would ad
   try {
     update();
     const texture = group.children[0].material.uniforms.uRingLattices.value, data = texture.image.data;
-    assert.equal(texture.image.width, 64);assert.equal(texture.image.height, 1);
+    assert.equal(texture.image.width, 64);assert.equal(texture.image.height, 2);
+    assert.equal(data.byteLength,2048,'the second metadata row adds 1024 owned bytes');
     assert.equal(texture.type, THREE.FloatType);assert.equal(texture.format, THREE.RGBAFormat);
     assert.equal(texture.minFilter, THREE.NearestFilter);assert.equal(texture.magFilter, THREE.NearestFilter);
     assert.equal(texture.generateMipmaps, false);assert.ok(data instanceof Float32Array);
@@ -225,7 +472,7 @@ test('each raised section retains its own normalized depth in the stable metadat
   } finally { group.userData.dispose(); }
 });
 
-test('simultaneous body slots own distinct metadata and clear retired lattice cells on reuse', () => {
+test('simultaneous body slots own distinct metadata and clear both retired rows on reuse', () => {
   const { group, body } = fixture();
   const camera = new THREE.PerspectiveCamera(55, 1.7, .5, 220000);
   const plainParts = body.shape.parts;
@@ -258,7 +505,9 @@ test('simultaneous body slots own distinct metadata and clear retired lattice ce
     const plainRing = { ...body, shape: { type: 'compound', parts: plainParts } };
     group.userData.update({ body: plainRing, camera, viewportHeight: 720 });
     assert.equal(firstUniforms.uSectionCount.value, 2);
-    assert.ok(firstTexture.image.data.every(value => value === 0), 'unplated compound reuse clears active and retired sections');
+    assert.ok(firstTexture.image.data.subarray(0,SUPPORT_ROW_OFFSET).every(value=>value===0),'unplated compound has no active or retired lattice words');
+    assert.ok(firstTexture.image.data.subarray(SUPPORT_ROW_OFFSET+2*4).every(value=>value===0),'both rows retire every section past the new compound');
+    assert.deepEqual(Array.from(firstTexture.image.data.subarray(SUPPORT_ROW_OFFSET,SUPPORT_ROW_OFFSET+4)),originalSectionSupport(plainParts[0],body.radius).map(Math.fround));
     const plainVersion = firstTexture.version;
     group.userData.update({ body: plainRing, camera, viewportHeight: 720 });
     assert.equal(firstTexture.version, plainVersion);
@@ -278,6 +527,7 @@ test('habitat primitives share their frame and finite metadata with the surface 
     update();const solid=group.children[0],air=solid.children[0],u=solid.material.uniforms,texture=u.uHabitatTerrain.value;
     texture.addEventListener('dispose',()=>disposals++);
     assert.equal(u.uHabitatGroupCount.value,1);assert.equal(u.uHabitatClimate.value,1);assert.deepEqual(u.uHabitatEcology.value.toArray(),[750,1100,.42]);
+    assert.ok(Number.isFinite(u.uHabitatCloudNormalizer.value)&&u.uHabitatCloudNormalizer.value>0,'the leased cloud denominator reaches the actual surface and optical uniforms');
     assert.equal(air.visible,true);assert.ok(air.renderOrder>0,'local air composites after transparent background stars');assert.equal(air.material.uniforms.uHabitatTerrain,u.uHabitatTerrain);
     const depth=new THREE.DepthTexture(1600,1000);let depthDisposals=0;
     depth.addEventListener('dispose',()=>depthDisposals++);
@@ -325,19 +575,253 @@ test('raised structures upload every slab and conservative ray supports enclose 
   try {
     update();
     const u=group.children[0].material.uniforms;
+    assert.equal(u.uSectionSupports,undefined,'support spheres no longer reserve 64 uniform vectors');
     assert.equal(u.uSectionCount.value,body.shape.parts.length);
     assert.ok(u.uSections.value.length>=body.shape.parts.length);
+    const texture=u.uRingLattices.value,data=texture.image.data;
     for(let i=0;i<body.shape.parts.length;i++){
-      const p=body.shape.parts[i],support=u.uSectionSupports.value[i];
+      const p=body.shape.parts[i],support=originalSectionSupport(p,body.radius),at=SUPPORT_ROW_OFFSET+i*4;
+      const packed=Array.from(data.subarray(at,at+4));
+      assert.deepEqual(packed,support.map(Math.fround),'same float32 values as the former vec4 uniform upload');
       assert.deepEqual(u.uSections.value[i].toArray(),[p.innerRadius,p.outerRadius,p.minY,p.maxY].map(n=>n/body.radius));
       const center=p.gapCenter+Math.PI,half=Math.PI-p.gapHalfAngle;
+      const rounding=Math.hypot(support[0]-packed[0],support[1]-packed[1],support[2]-packed[2])+Math.abs(support[3]-packed[3]);
       for(const radius of [p.innerRadius,p.surfaceLattice?.outerRadius??p.outerRadius])for(const y of [p.minY,p.maxY])for(let j=0;j<=32;j++){
         const angle=center-half+half*2*j/32;
-        const distance=Math.hypot(radius*Math.cos(angle)/body.radius-support.x,y/body.radius-support.y,radius*Math.sin(angle)/body.radius-support.z);
-        assert.ok(distance<=support.w+1e-12,`part ${i} physical surface must not be culled`);
+        const x=radius*Math.cos(angle)/body.radius,yy=y/body.radius,z=radius*Math.sin(angle)/body.radius;
+        assert.ok(Math.hypot(x-support[0],yy-support[1],z-support[2])<=support[3]+1e-12,`part ${i} original support encloses its physical surface`);
+        assert.ok(Math.hypot(x-packed[0],yy-packed[1],z-packed[2])<=packed[3]+rounding+1e-12,`part ${i} preserves the former upload rounding bound`);
       }
     }
-    const sections=u.uSections.value,supports=u.uSectionSupports.value;
-    update();assert.equal(u.uSections.value,sections);assert.equal(u.uSectionSupports.value,supports);
+    const sections=u.uSections.value,version=texture.version,buffer=data.buffer;
+    update();assert.equal(u.uSections.value,sections);assert.equal(texture.image.data.buffer,buffer);assert.equal(texture.version,version);
   }finally{group.userData.dispose();}
 });
+
+test('support-only metadata changes upload once while camera and unchanged float32 values reuse storage',()=>{
+  const {group,body,camera,update}=fixture();
+  try{
+    update();const texture=group.children[0].material.uniforms.uRingLattices.value,data=texture.image.data,buffer=data.buffer;
+    const initial=texture.version,original=data.slice();
+    update();update();assert.equal(texture.version,initial);
+    camera.position.addScalar(1200);camera.updateMatrixWorld();body.center[0]-=1200;update();
+    assert.equal(texture.version,initial,'body-local supports do not depend on the camera or floating origin');
+    assert.deepEqual(data,original);
+    body.shape.parts[0].minY-=130;update();
+    assert.equal(texture.version,initial+1);
+    assert.deepEqual(Array.from(data.subarray(SUPPORT_ROW_OFFSET,SUPPORT_ROW_OFFSET+4)),originalSectionSupport(body.shape.parts[0],body.radius).map(Math.fround));
+    assert.deepEqual(data.subarray(0,SUPPORT_ROW_OFFSET),original.subarray(0,SUPPORT_ROW_OFFSET),'support-only edits leave the lattice protocol unchanged');
+    const changed=data.slice();
+    body.shape.parts[0].minY+=1e-9;update();
+    assert.deepEqual(data,changed);assert.equal(texture.version,initial+1,'changes below float32 resolution do not request another upload');
+    assert.equal(data.buffer,buffer);
+  }finally{group.userData.dispose();}
+});
+
+test('one group history selects only the nearest visible habitat while gas and remote air retain their direct materials', () => {
+  const f = opticalFixture(), depth = new THREE.DepthTexture(64, 32);
+  try {
+    f.update([f.remote, f.gas, f.near]);
+    const remote = f.group.children[0].children[0], gas = f.group.children[2].children[0], near = f.group.children[4].children[0];
+    const directRemote = remote.material, directGas = gas.material, directNear = near.material;
+    f.group.userData.prepare(f.renderer);
+    assert.equal(remote.material, directRemote);assert.equal(gas.material, directGas);assert.equal(near.material, directNear);
+    assert.equal(remote.material.uniforms, f.group.children[0].material.uniforms);assert.equal(gas.material.uniforms, f.group.children[2].material.uniforms);
+    assert.equal(f.group.userData.habitatTemporal.targets, 0, 'binding does not create history before the opaque snapshot exists');
+    for (const air of [remote, gas, near]) { air.userData.setVolumePreparation(true);air.userData.setSceneDepth(depth, 64, 32, f.camera); }
+    const frames = f.group.userData.habitatTemporal.frames;
+    remote.userData.prepareVolume(f.renderer, 64, 32, f.camera);gas.userData.prepareVolume(f.renderer, 64, 32, f.camera);
+    assert.equal(f.group.userData.habitatTemporal.frames, frames);
+    near.userData.prepareVolume(f.renderer, 64, 32, f.camera);
+    assert.notEqual(near.material, directNear);assert.equal(near.material.uniforms.uBodyCenter, f.group.children[4].material.uniforms.uBodyCenter);
+    assert.equal(f.group.userData.habitatTemporal.frames, frames + 1);assert.equal(f.group.userData.habitatTemporal.targets, 3);
+    assert.equal(near.material.uniforms.uSceneDepth.value, depth);
+    assert.equal(directRemote.uniforms.uHasSceneDepth.value, 1);assert.equal(directGas.uniforms.uHasSceneDepth.value, 1);
+    for (const air of [remote, gas, near]) { air.userData.setSceneDepth(null);air.userData.setVolumePreparation(false); }
+    assert.equal(near.material.uniforms.uSceneDepth.value, null);
+    assert.equal(near.material, directNear);
+    f.renderer.extensions.has = () => false;f.group.userData.prepare(f.renderer);
+    assert.equal(near.material, directNear);assert.equal(remote.material, directRemote);assert.equal(gas.material, directGas);
+    assert.equal(f.group.userData.habitatTemporal.targets, 0, 'losing temporal support restores every complete direct path and releases history');
+  } finally { f.group.userData.dispose();depth.dispose(); }
+});
+
+test('GPU cache invalidation releases derived targets and rebuilds an unchanged habitat without disposing CPU or borrowed resources',()=>{
+  const image=new THREE.Texture(),f=opticalFixture({surfaceTexture:image,cloudTexture:image}),depth=new THREE.DepthTexture(64,32);
+  const options={radius:900000,halfWidth:.022,thickness:.0005,phase:1.3,broken:false,theme:'silver-dust',seed:'habitat-vegetation-fixture'};
+  const parts=cosmicRingParts(options),habitat=createRingHabitat({...options,parts}),inner=parts[0].innerRadius;
+  Object.assign(f.near,options,{shape:{type:'compound',parts,terrainGroups:habitat.terrainGroups},habitat:{climate:habitat.climate,ecology:habitat.ecology}});
+  let selected=false;
+  for(const patch of habitat.terrainGroups){
+    for(let i=0;i<patch.topGrid.columns*patch.topGrid.rows;i++){
+      const p=patch.vertices[i],x=p[0]+patch.center[0],y=p[1]+patch.center[1],z=p[2]+patch.center[2],r=Math.hypot(x,z),h=inner-r,n=patch.normals[i];
+      if(h>100&&h<500&&-(n[0]*x+n[2]*z)/r>.94){f.near.center=[-x*(1-120/r),-y,-z*(1-120/r)];selected=true;break;}
+    }
+    if(selected)break;
+  }
+  assert.ok(selected);
+  let borrowedDisposals=0,cpuDisposals=0;
+  image.addEventListener('dispose',()=>borrowedDisposals++);depth.addEventListener('dispose',()=>borrowedDisposals++);
+  try{
+    f.update([f.near]);
+    const solid=f.group.children[0],air=solid.children[0],direct=air.material,u=solid.material.uniforms;
+    const cpuResources=[solid.geometry,u.uHabitatTerrain.value,u.uRingLattices.value,u.uHabitatCloudNoise.value];
+    for(const resource of cpuResources)resource.addEventListener('dispose',()=>cpuDisposals++);
+    const fallback=u.uHabitatWeatherMap.value;
+    f.group.userData.prepare(f.renderer);
+    assert.equal(u.uHabitatWeatherReady.value,1);assert.equal(f.group.userData.shadowMapCount,2);
+    air.userData.setVolumePreparation(true);air.userData.setSceneDepth(depth,64,32,f.camera);
+    air.userData.prepareVolume(f.renderer,64,32,f.camera);air.userData.prepareVolume(f.renderer,64,32,f.camera);
+    assert.equal(f.group.userData.habitatTemporal.targets,3);assert.notEqual(air.material,direct);
+    const oldTargets=new Set(f.renderer.draws.map(draw=>draw.target).filter(Boolean)),oldWeather=u.uHabitatWeatherMap.value;
+    const disposals=new Map();
+    for(const target of oldTargets){disposals.set(target,0);target.addEventListener('dispose',()=>disposals.set(target,disposals.get(target)+1));}
+    f.group.userData.invalidateGpuCaches();f.group.userData.invalidateGpuCaches();
+    assert.equal(air.material,direct);assert.equal(f.group.userData.habitatTemporal.targets,0);
+    assert.equal(f.group.userData.habitatTemporal.historyFrames,0);assert.equal(f.group.userData.weatherCacheBytes,0);
+    assert.equal(u.uHabitatWeatherReady.value,0);assert.equal(u.uHabitatWeatherMap.value,fallback);
+    assert.equal(f.group.userData.shadowMapCount,0);assert.equal(u.uVegetationShadow.value,null);assert.equal(u.uVegetationShadowNear.value,null);
+    assert.equal(cpuDisposals,0);assert.equal(borrowedDisposals,0);
+    for(const count of disposals.values())assert.equal(count,1,'each invalidated target is released exactly once');
+    const start=f.renderer.draws.length;
+    f.group.userData.prepare(f.renderer);
+    assert.equal(u.uHabitatWeatherReady.value,1);assert.notEqual(u.uHabitatWeatherMap.value,oldWeather);
+    assert.equal(f.group.userData.shadowMapCount,2);
+    air.userData.setVolumePreparation(true);air.userData.prepareVolume(f.renderer,64,32,f.camera);
+    assert.equal(f.group.userData.habitatTemporal.historyFrames,1);
+    const rebuilt=new Set(f.renderer.draws.slice(start).map(draw=>draw.target).filter(Boolean));
+    assert.ok(rebuilt.size>=5,'unchanged descriptor/camera rebakes weather, both shadows and optical history');
+    for(const target of rebuilt){assert.ok(!oldTargets.has(target));disposals.set(target,0);target.addEventListener('dispose',()=>disposals.set(target,disposals.get(target)+1));}
+    f.group.userData.dispose();f.group.userData.dispose();
+    for(const count of disposals.values())assert.equal(count,1);
+    assert.equal(f.group.userData.habitatTemporal.targets,0);assert.equal(f.group.userData.weatherCacheBytes,0);
+    assert.equal(borrowedDisposals,0);
+  }finally{f.group.userData.dispose();image.dispose();depth.dispose();}
+});
+
+test('a ring below the volume visibility threshold cannot take history from the nearest composited habitat', () => {
+  const f = opticalFixture(), pass = new NebulaRenderPass(f.scene, f.camera), target = new THREE.WebGLRenderTarget(64, 32);
+  try {
+    f.near.visibility = .0005;f.update([f.near, f.remote]);
+    const faint = f.group.children[0].children[0], remote = f.group.children[2].children[0], directFaint = faint.material, directRemote = remote.material;
+    f.group.userData.prepare(f.renderer);pass.render(f.renderer, null, target);
+    const main = f.renderer.draws.findLast(draw => draw.scene === f.scene), remoteDraw = main.visible.find(draw => draw.object === remote);
+    assert.ok(remoteDraw);assert.ok(remoteDraw.material !== directRemote, 'the pass-composited ring must receive the single history');
+    assert.equal(faint.material, directFaint);assert.equal(remote.material, directRemote);
+    assert.equal(f.group.userData.habitatTemporal.frames, 1);assert.equal(f.group.userData.habitatTemporal.targets, 3);
+  } finally { pass.dispose();f.group.userData.dispose();target.dispose(); }
+});
+
+test('nearest-body replacement, retirement and gas slot reuse release one shared history without disposing borrowed resources', () => {
+  const image = new THREE.Texture(), f = opticalFixture({ surfaceTexture: image, cloudTexture: image, stellarTexture: image }), depth = new THREE.DepthTexture(64, 32);
+  let imageDisposals = 0, depthDisposals = 0, geometryDisposals = 0;
+  image.addEventListener('dispose', () => imageDisposals++);depth.addEventListener('dispose', () => depthDisposals++);
+  try {
+    f.update([f.near, f.remote]);
+    const a = f.group.children[0].children[0], b = f.group.children[2].children[0], directA = a.material, directB = b.material;
+    const geometry = f.group.children[0].geometry;geometry.addEventListener('dispose', () => geometryDisposals++);
+    const directDisposals = [0, 0];directA.addEventListener('dispose', () => directDisposals[0]++);directB.addEventListener('dispose', () => directDisposals[1]++);
+    f.group.userData.prepare(f.renderer);a.userData.setVolumePreparation(true);const presentation = a.material;let presentationDisposals = 0;
+    presentation.addEventListener('dispose', () => presentationDisposals++);
+    a.userData.setSceneDepth(depth, 64, 32, f.camera);
+    const start = f.renderer.draws.length;
+    a.userData.prepareVolume(f.renderer, 64, 32, f.camera);a.userData.prepareVolume(f.renderer, 64, 32, f.camera);
+    const historyTargets = new Set(f.renderer.draws.slice(start).map(draw => draw.target));let historyDisposals = 0;
+    for (const target of historyTargets) target.addEventListener('dispose', () => historyDisposals++);
+    a.userData.setSceneDepth(null);a.userData.setVolumePreparation(false);
+    f.remote.center = [0, 0, -1700000];f.update([f.near, f.remote]);f.group.userData.prepare(f.renderer);
+    assert.equal(a.material, directA);assert.equal(b.material, directB);assert.equal(historyDisposals, historyTargets.size);
+    assert.equal(f.group.userData.habitatTemporal.targets, 0);assert.equal(presentationDisposals, 0);
+    b.userData.setVolumePreparation(true);assert.equal(b.material, presentation);
+    b.userData.setSceneDepth(depth, 64, 32, f.camera);b.userData.prepareVolume(f.renderer, 64, 32, f.camera);b.userData.setSceneDepth(null);b.userData.setVolumePreparation(false);
+    assert.equal(f.group.userData.habitatTemporal.targets, 3);
+    f.update([f.near]);assert.equal(f.group.userData.habitatTemporal.targets, 0, 'dropping the selected slot retires its history immediately');
+    assert.equal(b.material, directB);assert.equal(b.visible, false);
+    f.group.userData.prepare(f.renderer);assert.equal(a.material, directA);a.userData.setVolumePreparation(true);assert.equal(a.material, presentation);
+    a.userData.setSceneDepth(depth, 64, 32, f.camera);a.userData.prepareVolume(f.renderer, 64, 32, f.camera);a.userData.setSceneDepth(null);a.userData.setVolumePreparation(false);
+    f.update([f.gas]);f.group.userData.prepare(f.renderer);
+    assert.equal(a.material, directA);assert.equal(a.visible, true);assert.equal(f.group.userData.habitatTemporal.targets, 0);
+    f.update([]);assert.equal(f.group.visible, false);assert.equal(f.group.userData.habitatTemporal.targets, 0);
+    f.group.userData.dispose();f.group.userData.dispose();
+    assert.equal(presentationDisposals, 1);assert.deepEqual(directDisposals, [1, 1]);assert.equal(geometryDisposals, 1);
+    assert.equal(imageDisposals, 0);assert.equal(depthDisposals, 0);
+  } finally { f.group.userData.dispose();image.dispose();depth.dispose(); }
+});
+
+for (const directPath of ['direct to screen', 'no composer buffer']) {
+  test(`${directPath} retains the complete direct atmosphere with cold or previously prepared history`, () => {
+    const f = opticalFixture(), pass = new NebulaRenderPass(f.scene, f.camera), target = new THREE.WebGLRenderTarget(64, 32);
+    try {
+      f.update([f.near]);const air = f.group.children[0].children[0], direct = air.material;
+      for (const warm of [false, true]) {
+        if (warm) {
+          pass.renderToScreen = false;f.group.userData.prepare(f.renderer);pass.render(f.renderer, null, target);
+          assert.equal(f.group.userData.habitatTemporal.targets, 3);assert.equal(air.material, direct);
+        }
+        f.group.userData.prepare(f.renderer);pass.renderToScreen = directPath === 'direct to screen';
+        const frames = f.group.userData.habitatTemporal.frames, copies = f.renderer.copies.length;
+        pass.render(f.renderer, null, pass.renderToScreen ? target : null);
+        const main = f.renderer.draws.findLast(draw => draw.scene === f.scene), airDraw = main.visible.find(draw => draw.object === air);
+        assert.ok(airDraw);assert.ok(airDraw.material === direct, 'an ordinary draw must consume the complete direct integral, never missing or stale history');
+        assert.equal(air.material, direct);assert.equal(direct.uniforms.uSceneDepth.value, null);
+        assert.equal(f.group.userData.habitatTemporal.frames, frames);assert.equal(f.renderer.copies.length, copies);
+        if (!warm) assert.equal(f.group.userData.habitatTemporal.targets, 0);
+      }
+    } finally { pass.dispose();f.group.userData.dispose();target.dispose(); }
+  });
+}
+
+for (const failedPhase of ['raw optical draw', 'history resolve', 'translucent draw']) {
+  test(`a ${failedPhase} failure restores the real body/pass integration and the next frame recovers`, () => {
+    const f = opticalFixture(), pass = new NebulaRenderPass(f.scene, f.camera, { reuseWorldMatrices: true });
+    const depth = new THREE.DepthTexture(64, 32), target = new THREE.WebGLRenderTarget(64, 32, { depthTexture: depth, samples: 4 }), prior = new THREE.WebGLRenderTarget(8, 8);
+    const failure = new Error(`${failedPhase} failed`), background = new THREE.Color(0x293847);
+    const materials = [new THREE.MeshBasicMaterial(), new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false })], geometry = new THREE.BoxGeometry();
+    const mixed = new THREE.Mesh(geometry, materials);f.scene.add(mixed);f.scene.background = background;
+    let depthDisposals = 0;depth.addEventListener('dispose', () => depthDisposals++);
+    try {
+      f.update([f.near, f.remote, f.gas]);
+      const near = f.group.children[0].children[0], remote = f.group.children[2].children[0], gas = f.group.children[4].children[0];
+      const airs = [near, remote, gas], direct = airs.map(air => air.material);
+      f.group.userData.prepare(f.renderer);f.renderer.setRenderTarget(prior);
+      const state = f.renderer.snapshot(), resolveDepth = target.resolveDepthBuffer, storeDepth = target.storeMultisampledDepthBuffer;
+      pass.clearColor = new THREE.Color(0xaa1122);pass.clearAlpha = .17;
+      const phases = [];
+      const inspect = draw => {
+        let phase;
+        if (draw.scene === f.scene) phase = draw.visible.some(item => item.object === near) ? 'translucent draw' : 'opaque draw';
+        else if (draw.visible.some(item => item.material.uniforms?.uTemporalRaw)) phase = 'history resolve';
+        else if (draw.visible.some(item => item.material.uniforms?.uHabitatSampleIndex)) phase = 'raw optical draw';
+        else return;
+        phases.push(phase);
+        if (phase === 'raw optical draw' || phase === 'history resolve') {
+          const snapshot = f.renderer.copies.at(-1)[1];
+          for (const material of direct) { assert.equal(material.uniforms.uSceneDepth.value, snapshot);assert.equal(material.uniforms.uHasSceneDepth.value, 1); }
+          assert.equal(mixed.material[0], materials[0]);assert.equal(mixed.material[1].visible, false);
+        }
+        if (phase === 'translucent draw') {
+          const nearDraw = draw.visible.find(item => item.object === near);
+          assert.notEqual(nearDraw.material, direct[0]);assert.ok(nearDraw.material.uniforms.uTemporalHistory.value);
+          assert.equal(draw.visible.find(item => item.object === remote).material, direct[1]);
+          assert.equal(draw.visible.find(item => item.object === gas).material, direct[2]);
+          assert.equal(mixed.material[0].visible, false);assert.equal(mixed.material[1], materials[1]);
+        }
+        return phase;
+      };
+      f.renderer.onRender = draw => { if (inspect(draw) === failedPhase) throw failure; };
+      assert.throws(() => pass.render(f.renderer, null, target), error => error === failure);
+      assert.deepEqual(phases, ['opaque draw', 'raw optical draw', 'history resolve', 'translucent draw'].slice(0, ['raw optical draw', 'history resolve', 'translucent draw'].indexOf(failedPhase) + 2));
+      assert.deepEqual(f.renderer.snapshot(), state);assert.equal(f.scene.background, background);assert.equal(f.scene.matrixWorldAutoUpdate, true);
+      assert.equal(mixed.material, materials);assert.equal(target.resolveDepthBuffer, resolveDepth);assert.equal(target.storeMultisampledDepthBuffer, storeDepth);
+      for (let i = 0; i < airs.length; i++) {
+        assert.equal(airs[i].material, direct[i]);assert.equal(direct[i].uniforms.uSceneDepth.value, null);assert.equal(direct[i].uniforms.uHasSceneDepth.value, 0);
+      }
+      assert.equal(depthDisposals, 0);
+      phases.length = 0;f.renderer.onRender = inspect;
+      f.group.userData.prepare(f.renderer);pass.render(f.renderer, null, target);
+      assert.deepEqual(phases, ['opaque draw', 'raw optical draw', 'history resolve', 'translucent draw']);
+      for (let i = 0; i < airs.length; i++) { assert.equal(airs[i].material, direct[i]);assert.equal(direct[i].uniforms.uSceneDepth.value, null); }
+      assert.equal(f.group.userData.habitatTemporal.targets, 3);assert.equal(depthDisposals, 0);
+    } finally { pass.dispose();f.group.userData.dispose();target.dispose();prior.dispose();depth.dispose();geometry.dispose();for (const material of materials) material.dispose(); }
+  });
+}

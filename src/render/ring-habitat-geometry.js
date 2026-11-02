@@ -1,6 +1,7 @@
 import * as THREE from 'three';
+import {TERRAIN_MESH_VERTEX_CAPACITY,TERRAIN_MESH_FACE_CAPACITY,TERRAIN_MESH_NODE_CAPACITY} from '../mesh-terrain.js';
 
-const PATCH_CAPACITY = 32, VERTICES_PER_PATCH = 640, FACES_PER_PATCH = 1280, NODES_PER_PATCH = 1024;
+const PATCH_CAPACITY = 32, VERTICES_PER_PATCH = TERRAIN_MESH_VERTEX_CAPACITY, FACES_PER_PATCH = TERRAIN_MESH_FACE_CAPACITY, NODES_PER_PATCH = TERRAIN_MESH_NODE_CAPACITY;
 const PATCH_TEXELS = PATCH_CAPACITY * 4;
 const VERTEX_BASE = PATCH_TEXELS;
 const FACE_BASE = VERTEX_BASE + PATCH_CAPACITY * VERTICES_PER_PATCH * 2;
@@ -11,7 +12,8 @@ const EMPTY = Object.freeze([]);
 
 /** One fixed texture per rendering slot; its renderer owns disposal.
  * Patch: center/radius, vertexFirst/count/faceFirst/count, nodeFirst/count/0/0.
- * Vertex: center-relative position then optional smooth lighting normal.
+ * Vertex: center-relative position, then smooth lighting normal.xyz / surfaceKind.w.
+ * Missing surfaceKinds mean natural ground (0); 1 marks exposed rock.
  * Face: three global vertex indices, in triangleOrder (the CPU BVH leaf order).
  * Node: min.xyz/leftOrFirst, max.xyz/rightOrNegativeLeafCount.
  * Positions, bounds and radii are divided by the ring radius. Normals are not.
@@ -56,7 +58,8 @@ function clearTexels(data, first, end) {
   return changed;
 }
 
-/** Generated meshes/BVHs are immutable and validated by their CPU owner.
+/** Mesh geometry/BVHs are immutable and validated by their CPU owner.
+ * The optional surfaceKinds channel is checked here before any texture write.
  * Check transport capacity before mutation. Reusing an immutable descriptor
  * skips all scans; numerically equal replacements also avoid another upload.
  */
@@ -68,9 +71,15 @@ export function setRingHabitatGeometry(texture, groups = EMPTY, radius) {
   let vertexCount = 0, faceCount = 0, nodeCount = 0;
   for (let i = 0; i < groups.length; i++) {
     const patch = groups[i];
-    if (patch.vertices.length > VERTICES_PER_PATCH) throw new RangeError('Ring habitat geometry exceeds 640 vertices per patch');
-    if (patch.faces.length > FACES_PER_PATCH) throw new RangeError('Ring habitat geometry exceeds 1280 faces per patch');
-    if (patch.nodes.length > NODES_PER_PATCH) throw new RangeError('Ring habitat geometry exceeds 1024 BVH nodes per patch');
+    if (patch.vertices.length > VERTICES_PER_PATCH) throw new RangeError(`Ring habitat geometry exceeds ${VERTICES_PER_PATCH} vertices per patch`);
+    if (patch.faces.length > FACES_PER_PATCH) throw new RangeError(`Ring habitat geometry exceeds ${FACES_PER_PATCH} faces per patch`);
+    if (patch.nodes.length > NODES_PER_PATCH) throw new RangeError(`Ring habitat geometry exceeds ${NODES_PER_PATCH} BVH nodes per patch`);
+    const kinds = patch.surfaceKinds;
+    if (kinds !== undefined) {
+      if (!Array.isArray(kinds) || kinds.length !== patch.vertices.length) throw new RangeError('Ring habitat surfaceKinds must match its vertices');
+      for (let j = 0; j < kinds.length; j++)
+        if (!Number.isFinite(kinds[j]) || kinds[j] < 0 || kinds[j] > 1) throw new RangeError('Ring habitat surfaceKinds must be finite values between 0 and 1');
+    }
     vertexCount += patch.vertices.length;faceCount += patch.faces.length;nodeCount += patch.nodes.length;
   }
   const data = texture.image.data;
@@ -82,11 +91,12 @@ export function setRingHabitatGeometry(texture, groups = EMPTY, radius) {
     if (writeTexel(data, i * 16 + 8, firstNode, patch.nodes.length, 0, 0)) changed = true;
     for (let j = 0; j < patch.vertices.length; j++) {
       const vertex = patch.vertices[j], offset = (VERTEX_BASE + (firstVertex + j) * 2) * 4;
+      const kind = patch.surfaceKinds === undefined ? 0 : patch.surfaceKinds[j];
       if (writeTexel(data, offset, vertex[0] / radius, vertex[1] / radius, vertex[2] / radius, 0)) changed = true;
       if (patch.normals) {
         const normal = patch.normals[j];
-        if (writeTexel(data, offset + 4, normal[0], normal[1], normal[2], 0)) changed = true;
-      } else if (writeTexel(data, offset + 4, 0, 0, 0, 0)) changed = true;
+        if (writeTexel(data, offset + 4, normal[0], normal[1], normal[2], kind)) changed = true;
+      } else if (writeTexel(data, offset + 4, 0, 0, 0, kind)) changed = true;
     }
     for (let j = 0; j < patch.faces.length; j++) {
       const face = patch.faces[patch.triangleOrder[j]];
@@ -117,6 +127,7 @@ uniform highp sampler2D uHabitatTerrain;
 uniform int uHabitatGroupCount;
 vec3 habitatTerrainShadingNormal=vec3(0.);
 float habitatTerrainOverflow=0.;
+float habitatTerrainRockCoverage=0.;
 
 vec4 habitatTerrainTexel(int index){
   return texelFetch(uHabitatTerrain,ivec2(index%${TEXTURE_WIDTH},index/${TEXTURE_WIDTH}),0);
@@ -210,7 +221,7 @@ vec2 habitatNodeInterval(int node,vec3 relative,vec3 ray,float minimum,float max
 bool habitatTerrainCast(vec3 origin,vec3 ray,float minimum,float maximum,
  out vec3 point,out vec3 normal,out float nearest){
   nearest=maximum;point=vec3(0.);normal=vec3(0.);
-  habitatTerrainShadingNormal=vec3(0.);habitatTerrainOverflow=0.;
+  habitatTerrainShadingNormal=vec3(0.);habitatTerrainOverflow=0.;habitatTerrainRockCoverage=0.;
   float raySquared=dot(ray,ray);
   int stack[32];float stackNear[32];
   for(int patchIndex=0;patchIndex<${PATCH_CAPACITY};patchIndex++){
@@ -240,7 +251,9 @@ bool habitatTerrainCast(vec3 origin,vec3 ray,float minimum,float maximum,
           vec4 hit=habitatTriangleRayHit(relative.x,relative.y,relative.z,ray.x,ray.y,ray.z,a.x,a.y,a.z,b.x,b.y,b.z,c.x,c.y,c.z,minimum,nearest);
           if(hit.x<nearest){
             nearest=hit.x;point=origin+ray*nearest;normal=normalize(cross(b-a,c-a));
-            vec3 smoothNormal=habitatTerrainTexel(ia+1).xyz*hit.y+habitatTerrainTexel(ib+1).xyz*hit.z+habitatTerrainTexel(ic+1).xyz*hit.w;
+            vec4 na=habitatTerrainTexel(ia+1),nb=habitatTerrainTexel(ib+1),nc=habitatTerrainTexel(ic+1);
+            vec3 smoothNormal=na.xyz*hit.y+nb.xyz*hit.z+nc.xyz*hit.w;
+            habitatTerrainRockCoverage=na.w*hit.y+nb.w*hit.z+nc.w*hit.w;
             habitatTerrainShadingNormal=dot(smoothNormal,smoothNormal)>0.?normalize(smoothNormal):normal;
           }
         }

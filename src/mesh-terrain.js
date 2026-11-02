@@ -3,7 +3,8 @@
  * validates topology once; synchronous queries use caller-owned scratch.
  */
 const EMPTY = Object.freeze({});
-const MAX_VERTICES = 640, MAX_TRIANGLES = 1280, MAX_NODES = 1024, LEAF_SIZE = 4;
+export const TERRAIN_MESH_VERTEX_CAPACITY=2048,TERRAIN_MESH_FACE_CAPACITY=4096,TERRAIN_MESH_NODE_CAPACITY=2048;
+const MAX_VERTICES=TERRAIN_MESH_VERTEX_CAPACITY,MAX_TRIANGLES=TERRAIN_MESH_FACE_CAPACITY,MAX_NODES=TERRAIN_MESH_NODE_CAPACITY,LEAF_SIZE=4;
 const positive = n => Number.isInteger(n) && n > 0;
 const vector = p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite);
 
@@ -74,7 +75,7 @@ export function buildTerrainMesh(mesh) {
       }
     }
     const index = nodes.length, node = { min, max, left: -1, right: -1, start, count: end - start };nodes.push(node);
-    if (nodes.length > MAX_NODES) throw new RangeError('Terrain BVH exceeds 1024 nodes');
+    if (nodes.length > MAX_NODES) throw new RangeError(`Terrain BVH exceeds ${MAX_NODES} nodes`);
     if (end - start > LEAF_SIZE) {
       let axis = 0;if (high[1] - low[1] > high[axis] - low[axis]) axis = 1;if (high[2] - low[2] > high[axis] - low[axis]) axis = 2;
       const middle = (start + end) >> 1;median(order, centroids, start, end - 1, middle, axis);
@@ -86,7 +87,7 @@ export function buildTerrainMesh(mesh) {
   return { ...mesh, nodes, triangleOrder: order, featureMasks: masks };
 }
 
-export function createMeshTerrainWorkspace({ maxDistanceNodes = 2048, maxSweepNodes = 1024, maxRoots = 32768, maxRootTests = 32768 } = EMPTY) {
+export function createMeshTerrainWorkspace({ maxDistanceNodes = TERRAIN_MESH_NODE_CAPACITY*2, maxSweepNodes = TERRAIN_MESH_NODE_CAPACITY, maxRoots = 32768, maxRootTests = 32768 } = EMPTY) {
   if (!positive(maxDistanceNodes) || !positive(maxSweepNodes) || !positive(maxRoots) || !positive(maxRootTests)) throw new RangeError('Mesh query budgets must be positive integers');
   return { maxDistanceNodes, maxSweepNodes, maxRoots, maxRootTests, stack: new Int32Array(32), nodeVisits: 0, tests: 0, rootCount: 0,
     status: 'complete', reason: undefined, closest: { squared: Infinity, point: [0, 0, 0], normal: [0, 0, 0], face: -1, feature: '', edgeA: -1, edgeB: -1, vertex: -1 } };

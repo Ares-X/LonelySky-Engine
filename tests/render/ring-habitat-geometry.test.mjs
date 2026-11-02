@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {buildTerrainMesh} from '../../src/mesh-terrain.js';
+import {buildTerrainMesh,TERRAIN_MESH_VERTEX_CAPACITY,TERRAIN_MESH_FACE_CAPACITY,TERRAIN_MESH_NODE_CAPACITY} from '../../src/mesh-terrain.js';
 import {createRingHabitat} from '../../src/ring-habitat.js';
 import {cosmicRingParts} from '../../src/cosmic-bodies.js';
 import { RING_HABITAT_GEOMETRY_GLSL as GLSL, createRingHabitatGeometryTexture, createEmptyRingHabitatGeometryTexture, setRingHabitatGeometry } from '../../src/render/ring-habitat-geometry.js';
 
-const f = Math.fround, VERTEX_BASE = 128, FACE_BASE = 41088, NODE_BASE = 82048, TEXELS = 147968;
+// Independent expected transport offsets, including the final padded row.
+const f = Math.fround, VERTEX_BASE = 128, FACE_BASE = 131200, NODE_BASE = 262272, TEXELS = 393728, USED_TEXELS = 393344;
 const near = (actual, expected, epsilon = 1e-5) => assert.ok(Math.abs(actual - expected) <= epsilon, `${actual} != ${expected}`);
 const dot = (a, b) => a.reduce((sum, value, i) => sum + value * b[i], 0);
 const sub = (a, b) => a.map((value, i) => value - b[i]);
@@ -55,12 +56,12 @@ test('fixed texture packs exact shared vertices, smooth normals, ordered faces a
   const groups = fixture(), radius = 830383.1183351576;
   withTexture(groups, radius, texture => {
     assert.equal(texture.userData.isHabitatFull, true);
-    assert.equal(texture.image.width, 512);assert.equal(texture.image.height, 289);
+    assert.equal(texture.image.width, 512);assert.equal(texture.image.height, 769);
     assert.equal(texture.format, THREE.RGBAFormat);assert.equal(texture.type, THREE.FloatType);
     assert.equal(texture.internalFormat, 'RGBA32F');assert.equal(texture.minFilter, THREE.NearestFilter);
     assert.equal(texture.magFilter, THREE.NearestFilter);assert.equal(texture.generateMipmaps, false);
     const data = texture.image.data;
-    assert.ok(data instanceof Float32Array);assert.equal(data.length, TEXELS * 4);
+    assert.ok(data instanceof Float32Array);assert.equal(data.length, TEXELS * 4);assert.equal(data.byteLength,6299648);
     let firstVertex = 0, firstFace = 0, firstNode = 0;
     for (let i = 0; i < groups.length; i++) {
       const patch = groups[i];
@@ -83,7 +84,7 @@ test('fixed texture packs exact shared vertices, smooth normals, ordered faces a
       }
       firstVertex+=patch.vertices.length;firstFace+=patch.faces.length;firstNode+=patch.nodes.length;
     }
-    assert.ok(data.slice(147584*4).every(n => n === 0));
+    assert.ok(data.slice(USED_TEXELS*4).every(n => n === 0));
   });
 });
 
@@ -120,6 +121,45 @@ test('shrinking and absent meshes clear retired sections without disturbing anot
   } finally { a.dispose();b.dispose(); }
 });
 
+test('surface kinds reuse normal alpha, upload numeric changes and clear back to legacy or retired mesh state', () => {
+  const legacy=box(),surfaceKinds=legacy.vertices.map((_,i)=>i/(legacy.vertices.length-1));
+  const rocky={...legacy,surfaceKinds};
+  withTexture([legacy],1,texture=>{
+    const data=texture.image.data,buffer=data.buffer,before=data.slice(),version=texture.version;
+    setRingHabitatGeometry(texture,[rocky],1);
+    assert.equal(texture.version,version+1);assert.equal(texture.image.data,data);assert.equal(data.buffer,buffer);
+    for(let i=0;i<surfaceKinds.length;i++){
+      const offset=(VERTEX_BASE+i*2+1)*4;
+      assert.deepEqual([...data.slice(offset,offset+4)],[...legacy.normals[i].map(f),f(surfaceKinds[i])]);
+    }
+    for(let i=0;i<data.length;i++){
+      const isKind=i>=(VERTEX_BASE+1)*4+3&&i<(VERTEX_BASE+legacy.vertices.length*2)*4&&i%8===7;
+      if(!isKind)assert.equal(data[i],before[i]);
+    }
+    setRingHabitatGeometry(texture,[{...legacy,surfaceKinds:[...surfaceKinds]}],1);
+    assert.equal(texture.version,version+1);
+    const noNormals={...rocky};delete noNormals.normals;
+    setRingHabitatGeometry(texture,[noNormals],1);
+    assert.deepEqual([...data.slice((VERTEX_BASE+3)*4,(VERTEX_BASE+4)*4)],[0,0,0,f(surfaceKinds[1])]);
+    setRingHabitatGeometry(texture,[legacy],1);assert.deepEqual(data,before);
+    setRingHabitatGeometry(texture,[rocky],1);
+    setRingHabitatGeometry(texture,undefined,1);assert.ok(data.every(n=>n===0));
+  });
+});
+
+test('invalid optional surface kinds reject all patches before changing texture bytes, upload state or descriptor cache', () => {
+  const patch=box(),valid=patch.vertices.map(()=>.5);
+  withTexture([patch],1,texture=>{
+    const before=texture.image.data.slice(),version=texture.version,state={...texture.userData};
+    const badValues=[new Float32Array(valid),valid.slice(1),[...valid,0],valid.map((n,i)=>i===3?NaN:n),valid.map((n,i)=>i===3?Infinity:n),valid.map((n,i)=>i===3?-.1:n),valid.map((n,i)=>i===3?1.1:n)];
+    for(const surfaceKinds of badValues){
+      const changedFirst={...patch,center:[20,30,40],surfaceKinds:valid};
+      assert.throws(()=>setRingHabitatGeometry(texture,[changedFirst,{...patch,surfaceKinds}],1),RangeError);
+      assert.deepEqual(texture.image.data,before);assert.equal(texture.version,version);assert.deepEqual(texture.userData,state);
+    }
+  });
+});
+
 test('all 32 patch slots fit and each representation limit rejects before mutation', () => {
   const patch = box(), groups = Array.from({length:32},()=>patch);
   withTexture(groups, 1e6, texture => {
@@ -128,11 +168,48 @@ test('all 32 patch slots fit and each representation limit rejects before mutati
     const last=(31*4+2)*4;
     assert.deepEqual([...before.slice(last,last+4)],[31*7,7,0,0]);
     assert.throws(()=>setRingHabitatGeometry(texture,[...groups,patch],1e6),RangeError);
-    for (const [field,limit] of [['vertices',640],['faces',1280],['nodes',1024]]) {
+    for (const [field,limit] of [['vertices',TERRAIN_MESH_VERTEX_CAPACITY],['faces',TERRAIN_MESH_FACE_CAPACITY],['nodes',TERRAIN_MESH_NODE_CAPACITY]]) {
       const invalid = {...patch,[field]:new Array(limit+1)};
       assert.throws(()=>setRingHabitatGeometry(texture,[patch,invalid],1e6),RangeError);
     }
     assert.deepEqual(texture.image.data,before);assert.equal(texture.version,version);
+  });
+});
+
+test('a closed mesh at both expanded capacities packs every slot within the explicit BVH node budget',()=>{
+  // A 32x64 torus reaches 2048 vertices / 4096 faces exactly. Its independent
+  // periodic topology is closed and outward, rather than padded fake records.
+  const columns=32,rows=64,vertices=[],normals=[],faces=[];
+  for(let column=0;column<columns;column++)for(let row=0;row<rows;row++){
+    const u=column*Math.PI*2/columns,v=row*Math.PI*2/rows,radial=3+.75*Math.cos(v);
+    vertices.push([radial*Math.cos(u),.75*Math.sin(v),radial*Math.sin(u)]);
+    normals.push([Math.cos(v)*Math.cos(u),Math.sin(v),Math.cos(v)*Math.sin(u)]);
+  }
+  for(let column=0;column<columns;column++)for(let row=0;row<rows;row++){
+    const a=column*rows+row,b=((column+1)%columns)*rows+row,c=column*rows+(row+1)%rows,d=((column+1)%columns)*rows+(row+1)%rows;
+    faces.push([a,c,b],[b,c,d]);
+  }
+  const patch=buildTerrainMesh({center:[0,0,0],radius:3.75,vertices,faces,normals});
+  assert.equal(patch.vertices.length,TERRAIN_MESH_VERTEX_CAPACITY);
+  assert.equal(patch.faces.length,TERRAIN_MESH_FACE_CAPACITY);
+  assert.equal(patch.nodes.length,2047);assert.equal(TERRAIN_MESH_NODE_CAPACITY,2048);
+  const groups=Array.from({length:32},()=>patch);
+  withTexture(groups,1,texture=>{
+    const data=texture.image.data,firstVertex=31*2048,firstFace=31*4096,firstNode=31*2047;
+    assert.deepEqual([...data.slice(31*16+4,31*16+8)],[firstVertex,2048,firstFace,4096]);
+    assert.deepEqual([...data.slice(31*16+8,31*16+12)],[firstNode,2047,0,0]);
+    assert.equal(texture.userData.habitatVertexCount,32*2048);assert.equal(texture.userData.habitatFaceCount,32*4096);
+    assert.equal(texture.userData.habitatNodeCount,32*2047);
+    const lastFace=(FACE_BASE+32*4096-1)*4;
+    assert.deepEqual([...data.slice(lastFace,lastFace+4)],[...patch.faces[patch.triangleOrder.at(-1)].map(i=>firstVertex+i),0]);
+    const unusedNodes=(NODE_BASE+32*2047*2)*4;
+    assert.ok(data.slice(unusedNodes).every(value=>value===0),'remaining node capacity and texture padding stay empty');
+    // Execute the packed traversal and compare original faces independently,
+    // including a real torus hole miss and an inside-to-outside surface hit.
+    for(const [origin,ray]of [[[-10,.2,0],[1,0,0]],[[0,0,0],[0,1,0]],[[3,0,0],[0,1,0]],[[0,0,10],[0,0,-1]]]){
+      const actual=shaderCast(texture,origin,ray),expected=referenceRay(origin,ray,patch);
+      assert.equal(actual.overflow,0);assert.equal(actual.hit,expected.nearest<100);near(actual.nearest,expected.nearest,1e-5);
+    }
   });
 });
 
@@ -169,12 +246,13 @@ function shaderCast(texture, origin, ray, minimum=0, maximum=100) {
   let body=match[1].replace('float raySquared=dot(ray,ray);','let raySquared=f(dot(ray,ray));').replace('int stack[32];float stackNear[32];','let stack=new Int32Array(32);let stackNear=new Float32Array(32);')
     .replace('vec3 relative=origin-bounds.xyz;','let relative=vsub(origin,bounds.xyz);')
     .replace('point=origin+ray*nearest;normal=normalize(cross(b-a,c-a));','point=vadd(origin,vmul(ray,nearest));normal=normalize(cross(vsub(b,a),vsub(c,a)));')
-    .replace(/vec3 smoothNormal=([^;]+);/,'let smoothNormal=vadd(vadd(vmul(habitatTerrainTexel(ia+1).xyz,hit.y),vmul(habitatTerrainTexel(ib+1).xyz,hit.z)),vmul(habitatTerrainTexel(ic+1).xyz,hit.w));')
+    .replace(/vec3 smoothNormal=([^;]+);/,'let smoothNormal=vadd(vadd(vmul(na.xyz,hit.y),vmul(nb.xyz,hit.z)),vmul(nc.xyz,hit.w));')
     .replace(/\b(int|float|vec[234]|bool) /g,'let ').replace(/\bint\(/g,'Math.trunc(')
     .replace(/vec3\(0\.\)/g,'vector(0,0,0)')
-    .replace('return nearest<maximum;','return {hit:nearest<maximum,nearest,point,normal,shadingNormal:habitatTerrainShadingNormal,overflow:habitatTerrainOverflow};');
+    .replace(/habitatTerrainRockCoverage=([^;]+);/g,'habitatTerrainRockCoverage=f($1);')
+    .replace('return nearest<maximum;','return {hit:nearest<maximum,nearest,point,normal,shadingNormal:habitatTerrainShadingNormal,overflow:habitatTerrainOverflow,rockCoverage:habitatTerrainRockCoverage};');
   const execute=new Function('f','origin','ray','minimum','maximum','uHabitatGroupCount','habitatTerrainTexel','habitatTriangleRayHit','habitatNodeInterval','habitatBoundIntersects','vsub','vadd','vmul','normalize','cross','dot','vector',
-    'let nearest,point,normal,habitatTerrainShadingNormal,habitatTerrainOverflow;'+body);
+    'let nearest,point,normal,habitatTerrainShadingNormal,habitatTerrainOverflow,habitatTerrainRockCoverage;'+body);
   return execute(f,vector(...origin),vector(...ray),f(minimum),f(maximum),texture.userData.habitatGroupCount,fetch,triangleKernel,nodeInterval,bound,vsub,vadd,vmul,vnormalize,vcross,dot,vector);
 }
 
@@ -206,6 +284,25 @@ test('actual shader traversal matches original closed mesh faces and returns geo
     const result=shaderCast(texture,[-20,1,1],[1,0,0]);
     assert.ok(Math.abs(result.shadingNormal[1])>.05);assert.equal(result.normal[1],0);
   });
+});
+
+test('real hit barycentrics carry the rock transition and nearest replacement keeps coverage with that same triangle',()=>{
+  const patch=box();patch.surfaceKinds=[0,0,0,0,0,1,1,0];
+  withTexture([patch],1,texture=>{
+    for(const [x,expected] of [[-1,.25],[0,.5],[1,.75]]){
+      const actual=shaderCast(texture,[x,.8,20],[0,0,-1]);
+      near(actual.nearest,16,0);near(actual.rockCoverage,expected,1e-6);
+      assert.deepEqual(actual.normal.slice(0,3),[0,0,1]);assert.equal(actual.overflow,0);
+    }
+    assert.equal(shaderCast(texture,[20,20,20],[0,0,-1]).rockCoverage,0);
+  });
+  const far=box([15,0,0]),close=box();
+  far.surfaceKinds=far.vertices.map(()=>1);close.surfaceKinds=close.vertices.map(()=>.25);
+  for(const groups of [[far,close],[close,far]])withTexture(groups,1,texture=>{
+    const actual=shaderCast(texture,[-20,0,0],[1,0,0]);
+    near(actual.nearest,18,0);near(actual.rockCoverage,.25,1e-6);assert.equal(actual.overflow,0);
+  });
+  withTexture([box()],1,texture=>assert.equal(shaderCast(texture,[-20,0,0],[1,0,0]).rockCoverage,0));
 });
 
 test('shared edges, inside exits, parallel slabs, nonunit rays and strict interval clipping retain exact mesh hits',()=>{
@@ -278,15 +375,17 @@ test('production continuous heightgrid/BVH packs the full landscape and retains 
   options.parts=cosmicRingParts(options);
   const groups=createRingHabitat(options).terrainGroups;
   assert.ok(groups.length>0&&groups.length<=32);
-  for(const patch of groups){assert.equal(patch.vertices.length,606);assert.equal(patch.faces.length,1208);assert.ok(patch.nodes.length<=1024);}
+  for(const patch of groups){assert.ok(patch.vertices.length<=TERRAIN_MESH_VERTEX_CAPACITY);assert.ok(patch.faces.length<=TERRAIN_MESH_FACE_CAPACITY);assert.ok(patch.nodes.length<=TERRAIN_MESH_NODE_CAPACITY);}
   withTexture(groups,options.radius,texture=>{
-    assert.equal(texture.userData.habitatVertexCount,groups.length*606);
-    assert.equal(texture.userData.habitatFaceCount,groups.length*1208);
+    assert.equal(texture.userData.habitatVertexCount,groups.reduce((sum,patch)=>sum+patch.vertices.length,0));
+    assert.equal(texture.userData.habitatFaceCount,groups.reduce((sum,patch)=>sum+patch.faces.length,0));
+    let rockSamples=0;
     // Every sample executes the real source traversal across all packed patches.
     // Offsets straddle top, curved bottom and stitched sidewall face ranges.
     for(const patchIndex of [0,Math.floor(groups.length/2),groups.length-1]){
       const patch=groups[patchIndex];
-      for(const faceIndex of [0,127,255,511,777,1023,1024,1100,1207]){
+      const rockFaces=patch.refinedFaces.flatMap(refined=>[refined.faces[0],refined.faces.at(-1)]);
+      for(const faceIndex of [0,127,255,511,777,1023,1024,1100,patch.faces.length-1,...rockFaces]){
         const [a,b,c]=patch.faces[faceIndex].map(i=>patch.vertices[i]);
         const normal=normalize(cross(sub(b,a),sub(c,a)));
         const local=a.map((n,i)=>(n+b[i]+c[i])/3+normal[i]*2);
@@ -295,6 +394,12 @@ test('production continuous heightgrid/BVH packs the full landscape and retains 
         const actual=shaderCast(texture,origin.map(n=>f(n/options.radius)),ray,0,100/options.radius);
         assert.equal(actual.overflow,0);assert.ok(actual.hit,`patch ${patchIndex} face ${faceIndex}`);
         near(actual.nearest*options.radius,expected.nearest,.15);
+        if(rockFaces.includes(faceIndex)){
+          // A face centroid carries the mean of its three vertex kinds. This
+          // also exercises real mixed natural/rock faces and all-rock terraces.
+          const expectedCoverage=patch.faces[faceIndex].reduce((sum,index)=>sum+patch.surfaceKinds[index],0)/3;
+          near(actual.rockCoverage,expectedCoverage,.005);rockSamples++;
+        }
         // The geometric normal belongs to the actual float32 packed face.
         // Thin buried walls amplify quantization relative to a double normal.
         const [pa,pb,pc]=expected.face.map(i=>vector(...patch.vertices[i].map(n=>f(n/options.radius))));
@@ -302,5 +407,6 @@ test('production continuous heightgrid/BVH packs the full landscape and retains 
         for(let axis=0;axis<3;axis++)near(actual.normal[axis],packedNormal[axis],1e-6);
       }
     }
+    assert.ok(rockSamples>0,'production rock faces were actually intersected');
   });
 });

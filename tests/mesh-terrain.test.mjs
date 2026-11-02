@@ -82,7 +82,7 @@ test('one-time builder preserves geometry and constructs deterministic bounded b
       visit(node.left, level + 1);visit(node.right, level + 1);
     }
   }
-  visit(0, 0);assert.ok(depth < 16);assert.ok(mesh.nodes.length <= 1024);
+  visit(0, 0);assert.ok(depth < 16);assert.ok(mesh.nodes.length <= 2048);
   assert.deepEqual(covered.sort((a, b) => a - b), input.faces.map((_, i) => i));
 });
 
@@ -91,7 +91,7 @@ test('construction rejects open, reversed, degenerate and oversized data before 
   const reversed = boxInput();reversed.faces = reversed.faces.map(f => [...f].reverse());assert.throws(() => buildTerrainMesh(reversed), RangeError);
   const degenerate = boxInput();degenerate.faces[0][1] = degenerate.faces[0][0];assert.throws(() => buildTerrainMesh(degenerate), RangeError);
   const invalidBound = boxInput();invalidBound.radius = 1;assert.throws(() => buildTerrainMesh(invalidBound), RangeError);
-  const oversized = boxInput();oversized.vertices = new Array(641).fill([0, 0, 0]);oversized.normals = new Array(641).fill([1, 0, 0]);
+  const oversized = boxInput();oversized.vertices = new Array(2049).fill([0, 0, 0]);oversized.normals = new Array(2049).fill([1, 0, 0]);
   assert.throws(() => buildTerrainMesh(oversized), RangeError);
 });
 
@@ -199,19 +199,158 @@ function referenceMeshDistance(mesh, local) {
   }
   return (Math.abs(angle) > Math.PI * 2 ? -1 : 1) * Math.sqrt(squared);
 }
+function faceGeometry(mesh, index) {
+  const face = Array.isArray(index) ? index : mesh.faces[index], a = new THREE.Vector3(...mesh.vertices[face[0]]), b = new THREE.Vector3(...mesh.vertices[face[1]]), c = new THREE.Vector3(...mesh.vertices[face[2]]);
+  const point = a.clone().add(b).add(c).multiplyScalar(1 / 3), normal = b.clone().sub(a).cross(c.clone().sub(a)).normalize();
+  const line = new THREE.Line3(), closest = new THREE.Vector3();let clearance = Infinity;
+  for (let i = 0; i < 3; i++) {
+    line.start.fromArray(mesh.vertices[face[i]]);line.end.fromArray(mesh.vertices[face[(i + 1) % 3]]);line.closestPointToPoint(point, true, closest);clearance = Math.min(clearance, closest.distanceTo(point));
+  }
+  const world = point.clone().add(new THREE.Vector3(...mesh.center));
+  return { point, normal, clearance, upright: -(normal.x * world.x + normal.z * world.z) / Math.hypot(world.x, world.z) };
+}
+function referenceRayFace(mesh, origin, direction) {
+  const ray = new THREE.Ray(origin, direction), a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3(), point = new THREE.Vector3();
+  let nearest = Infinity, first = -1;
+  for (let i = 0; i < mesh.faces.length; i++) {
+    const face = mesh.faces[i];a.fromArray(mesh.vertices[face[0]]);b.fromArray(mesh.vertices[face[1]]);c.fromArray(mesh.vertices[face[2]]);
+    if (ray.intersectTriangle(a, b, c, false, point)) { const distance = origin.distanceTo(point);if (distance < nearest) { nearest = distance;first = i; } }
+  }
+  return first;
+}
+// Independent sphere entry: convex minimization and bisection of Three.js's
+// closest-point distance to each triangle, with no CPU CCD root equations or BVH.
+function referenceSphereEntry(mesh, start, end, radius) {
+  const triangle = new THREE.Triangle(), point = new THREE.Vector3(), closest = new THREE.Vector3(), direction = end.clone().sub(start);
+  let first = 1, face = -1;
+  for (let i = 0; i < mesh.faces.length; i++) {
+    const indices = mesh.faces[i];triangle.a.fromArray(mesh.vertices[indices[0]]);triangle.b.fromArray(mesh.vertices[indices[1]]);triangle.c.fromArray(mesh.vertices[indices[2]]);
+    const squared = t => { point.copy(start).addScaledVector(direction, t);triangle.closestPointToPoint(point, closest);return point.distanceToSquared(closest); };
+    let low = 0, high = 1;
+    for (let iteration = 0; iteration < 60; iteration++) {
+      const a = (2 * low + high) / 3, b = (low + 2 * high) / 3;if (squared(a) < squared(b)) high = b;else low = a;
+    }
+    const minimum = (low + high) / 2;
+    if (squared(minimum) >= radius * radius - 1e-8) continue;
+    low = 0;high = minimum;
+    for (let iteration = 0; iteration < 60; iteration++) { const middle = (low + high) / 2;if (squared(middle) > radius * radius) low = middle;else high = middle; }
+    const entry = (low + high) / 2;if (entry < first) { first = entry;face = i; }
+  }
+  return { fraction: first, face };
+}
+function assertClosedFaces(mesh, faceIndices, expectedBoundary = []) {
+  const edges = new Map();
+  for (const index of faceIndices) {
+    const face = mesh.faces[index];
+    assert.ok(new Set(face).size === 3);
+    for (let edge = 0; edge < 3; edge++) {
+      const a = face[edge], b = face[(edge + 1) % 3], key = `${Math.min(a, b)}:${Math.max(a, b)}`;
+      const entry = edges.get(key) ?? { count: 0, balance: 0 };entry.count++;entry.balance += a < b ? 1 : -1;edges.set(key, entry);
+    }
+  }
+  const boundary = [];
+  for (const [key, edge] of edges) {
+    if (edge.count === 1) boundary.push(key);else { assert.equal(edge.count, 2, 'every internal edge has two incident faces');assert.equal(edge.balance, 0, 'incident faces have opposite edge winding'); }
+  }
+  assert.deepEqual(boundary.sort(), [...expectedBoundary].sort());
+}
 
 test('actual closed heightgrid BVH agrees with independent Three.js nearest triangles and solid-angle sign', () => {
   const mesh = productionMesh(), w = createMeshTerrainWorkspace(), out = output(), bounds = mesh.nodes[0];
-  assert.equal(mesh.vertices.length, 606);assert.equal(mesh.faces.length, 1208);assert.ok(mesh.nodes.length <= 1024);
+  for (const patch of habitat.terrainGroups) {
+    assert.ok(patch.vertices.length <= 2048);assert.ok(patch.faces.length <= 4096);assert.ok(patch.nodes.length <= 2048);
+    assert.ok(patch.refinedFaces.length <= 2, 'detail is a finite set of physical rock sites');
+  }
+  assertClosedFaces(mesh, mesh.faces.map((_, i) => i));
+  assert.ok(mesh.refinedFaces.length > 0);
+  for (const refined of mesh.refinedFaces) {
+    assert.ok(refined.faces.length > 1 && refined.faces.includes(refined.face));
+    const boundary = refined.base.map((a, i) => { const b = refined.base[(i + 1) % 3];return `${Math.min(a, b)}:${Math.max(a, b)}`; });
+    assertClosedFaces(mesh, refined.faces, boundary);
+    const original = faceGeometry(mesh, refined.base), vertices = new Set(refined.faces.flatMap(index => mesh.faces[index]));
+    let raised = 0, transitionVertices = 0, rockVertices = 0;
+    for (const vertex of vertices) if (!refined.base.includes(vertex)) {
+      assert.ok(mesh.vertexUV[vertex]);
+      const height = new THREE.Vector3(...mesh.vertices[vertex]).sub(original.point).dot(original.normal);
+      const world = new THREE.Vector3(...mesh.vertices[vertex]).add(new THREE.Vector3(...mesh.center));
+      const radialHeight = height / (-(original.normal.x * world.x + original.normal.z * world.z) / Math.hypot(world.x, world.z));
+      assert.ok(radialHeight >= -1e-8);
+      if (Math.abs(radialHeight) < 1e-8) assert.equal(mesh.surfaceKinds[vertex], 0, 'the unchanged slope cannot become bare rock');
+      if (mesh.surfaceKinds[vertex] === 0) { assert.ok(radialHeight <= 6 + 1e-8);transitionVertices++; }
+      else {
+        assert.equal(mesh.surfaceKinds[vertex], 1);assert.ok(radialHeight > 0);
+        raised = Math.max(raised, radialHeight);rockVertices++;
+      }
+    }
+    assert.ok(transitionVertices > 0 && rockVertices > 0, 'a natural-material transition surrounds the finite raised rock');
+    assert.ok(raised > 0, 'the replacement triangles have real raised geometry above the original face');
+  }
   let state = 2930;const random = () => { state = (Math.imul(state, 1664525) + 1013904223) >>> 0;return state / 4294967296; };
   for (let i = 0; i < 24; i++) {
     const local = bounds.min.map((n, axis) => n + (bounds.max[axis] - n) * (random() * 1.2 - .1)), point = local.map((n, axis) => n + mesh.center[axis]);
-    near(sample(mesh, point, w, out).distance, referenceMeshDistance(mesh, local), 2e-7);assert.ok(w.nodeVisits <= 2048);
+    near(sample(mesh, point, w, out).distance, referenceMeshDistance(mesh, local), 2e-7);assert.ok(w.nodeVisits <= 4096);
   }
   for (const vertex of mesh.vertices) {
     const point = vertex.map((n, i) => n + mesh.center[i]), result = sample(mesh, point, w, out);
     assert.ok(Math.abs(result.distance) < 1e-8);assert.ok(result.normal.every(Number.isFinite));near(Math.hypot(...result.normal), 1, 1e-8);
   }
+});
+
+test('independent nearest/sign oracles cover both sides of the retained refined rock triangles', () => {
+  const mesh = productionMesh(), w = createMeshTerrainWorkspace(), out = output();let positive = 0, negative = 0;
+  for (const refined of mesh.refinedFaces) for (const index of [refined.faces[0], refined.faces[Math.floor(refined.faces.length / 2)], refined.faces.at(-1)]) {
+    const { point, normal } = faceGeometry(mesh, index);
+    for (const offset of [-.5, .5]) {
+      const local = point.clone().addScaledVector(normal, offset), world = local.clone().add(new THREE.Vector3(...mesh.center)), expected = referenceMeshDistance(mesh, local.toArray());
+      near(sample(mesh, world.toArray(), w, out).distance, expected, 2e-7);
+      assert.ok(expected * offset > 0, 'the independent closed-mesh oracle distinguishes each face exterior from its interior');
+      if (expected > 0) positive++;else if (expected < 0) negative++;
+    }
+  }
+  assert.ok(positive > 0 && negative > 0, 'new finite rock clusters are checked as actual closed solid boundaries');
+});
+
+test('exposed refined steep and top rock facets block zero/ship-radius high-speed crossings with real face normals', () => {
+  const mesh = productionMesh(), span = mesh.radius * 3, center = new THREE.Vector3(...mesh.center), w = createSolidWorkspace();let tested = 0;
+  // The compact clusters have smaller facets than the former broad platforms.
+  // Select representative exposed steep/top faces across the retained sites,
+  // using only geometry and independent rays, never the physics hit result.
+  const candidates = mesh.refinedFaces.flatMap(refined => {
+    const base = faceGeometry(mesh, refined.base);
+    return refined.faces.map(index => ({ index, ...faceGeometry(mesh, index), base }));
+  })
+    .filter(face => mesh.faces[face.index].some(vertex => mesh.surfaceKinds[vertex] === 1)
+      && face.point.clone().sub(face.base.point).dot(face.base.normal) > 1e-6)
+    .sort((a, b) => b.clearance - a.clearance);
+  for (const upright of [value => value < .5, value => value >= .85]) {
+    const representatives = candidates.filter(face => upright(face.upright)
+      && referenceRayFace(mesh, face.point.clone().addScaledVector(face.normal, span), face.normal.clone().negate()) === face.index).slice(0, 2);
+    assert.equal(representatives.length, 2, 'the actual retained geometry provides two exposed representatives of each orientation');
+    for (const face of representatives) {
+      const startLocal = face.point.clone().addScaledVector(face.normal, span), endLocal = face.point.clone().addScaledVector(face.normal, -span);
+      const expectedSphere = referenceSphereEntry(mesh, startLocal, endLocal, 8);
+      assert.ok(expectedSphere.face >= 0 && expectedSphere.fraction < .5);
+      // A finite-radius sphere can reach a neighboring microfold before the
+      // central ray face. Its first triangle and contact normal come from the
+      // independent full-mesh closest-point oracle, not a planar radius offset.
+      const sphereCenter = startLocal.clone().lerp(endLocal, expectedSphere.fraction), sphereFace = mesh.faces[expectedSphere.face];
+      const sphereTriangle = new THREE.Triangle(...sphereFace.map(index => new THREE.Vector3(...mesh.vertices[index])));
+      const sphereClosest = sphereTriangle.closestPointToPoint(sphereCenter, new THREE.Vector3()), sphereNormal = sphereCenter.clone().sub(sphereClosest).normalize();
+      near(referenceMeshDistance(mesh, sphereCenter.toArray()), 8, 2e-7);
+      const start = startLocal.clone().add(center).toArray(), end = endLocal.clone().add(center).toArray();
+      for (const radius of [0, 8]) {
+        assert.ok(referenceMeshDistance(mesh, startLocal.toArray()) > radius);assert.ok(referenceMeshDistance(mesh, endLocal.toArray()) > radius);
+        const hit = sweep(mesh, start, end, radius, undefined, w);
+        assert.equal(hit.status, 'hit', hit.reason);near(hit.fraction, radius === 0 ? .5 : expectedSphere.fraction, 1e-10);
+        if (radius === 0) assert.equal(hit.feature, 'mesh-face');
+        const expectedNormal = radius === 0 ? face.normal : sphereNormal;
+        for (let axis = 0; axis < 3; axis++) near(hit.normal[axis], expectedNormal.getComponent(axis), radius === 0 ? 1e-12 : 2e-8);
+        const safe = start.map((n, axis) => n + (end[axis] - n) * hit.safeFraction - mesh.center[axis]);
+        assert.ok(referenceMeshDistance(mesh, safe) >= radius - 2e-7);tested++;
+      }
+    }
+  }
+  assert.ok(tested >= 8);
 });
 
 test('a real exposed face keeps its geometric normal at contact and blocks a radius-zero crossing', () => {

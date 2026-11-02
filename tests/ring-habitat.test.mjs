@@ -23,9 +23,13 @@ function verifyGeometry(input,habitat){
   assert.ok(habitat.terrainGroups.length<=32);
   for(const group of habitat.terrainGroups){
     assert.ok(Object.isFrozen(group)&&Object.isFrozen(group.vertices)&&Object.isFrozen(group.faces)&&Object.isFrozen(group.normals));
-    assert.equal(group.vertices.length,606);assert.equal(group.faces.length,1208);assert.equal(group.normals.length,606);
-    assert.ok(group.nodes.length<=1024);assert.equal(group.triangleOrder.length,1208);
+    assert.equal(group.vertices.length,579+group.refinedFaces.length*529);assert.equal(group.faces.length,1154+group.refinedFaces.length*1058);assert.equal(group.normals.length,group.vertices.length);
+    assert.ok(group.vertices.length<=2048&&group.faces.length<=4096);
+    assert.ok(group.nodes.length<=2048);assert.equal(group.triangleOrder.length,group.faces.length);
     assert.ok(Object.isFrozen(group.nodes)&&Object.isFrozen(group.triangleOrder));
+    assert.equal(group.surfaceKinds.length,group.vertices.length);assert.equal(group.vertexUV.length,group.vertices.length);
+    assert.ok(Object.isFrozen(group.surfaceKinds)&&Object.isFrozen(group.vertexUV)&&Object.isFrozen(group.refinedFaces));
+    assert.ok(group.surfaceKinds.every((kind,index)=>(kind===0||kind===1)&&(index>=579||kind===0)));
     let highest=0;
     for(let index=0;index<group.vertices.length;index++){
       const vertex=group.vertices[index],p=world(group,vertex),radial=Math.hypot(p[0],p[2]);
@@ -47,7 +51,14 @@ function verifyGeometry(input,habitat){
         const a=face[i],b=face[(i+1)%3],key=a<b?`${a},${b}`:`${b},${a}`;
         const edge=edges.get(key)??[0,0];edge[0]++;edge[1]+=a<b?1:-1;edges.set(key,edge);
       }
-      const buried=faceIndex>=1024;
+      const buried=faceIndex>=1024&&faceIndex<1154;
+      if(!buried){
+        const [a,b,c]=face.map(i=>group.vertexUV[i]);
+        assert.ok((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])>0,'all top triangles retain a nonfolded UV graph');
+        const px=group.center[0]+(group.vertices[face[0]][0]+group.vertices[face[1]][0]+group.vertices[face[2]][0])/3;
+        const pz=group.center[2]+(group.vertices[face[0]][2]+group.vertices[face[1]][2]+group.vertices[face[2]][2])/3;
+        assert.ok(-normal[0]*px-normal[2]*pz>0,'the actual physical top surface remains a radial graph too');
+      }
       // Independent barycentric samples exercise actual top, curved bottom
       // and side faces. This does not use any terrain distance/CCD function.
       for(let i=0;i<=3;i++)for(let j=0;j<=3-i;j++){
@@ -69,6 +80,15 @@ test('continuous meshes are deterministic, frozen, independently seeded and pres
   const themed=createRingHabitat(options({theme:'dark-rift'}));assert.equal(themed.climate,1);assert.deepEqual(themed.terrainGroups,a.terrainGroups);
   const parent=randomFromSeed('published-layout'),control=randomFromSeed('published-layout');
   assert.equal(parent(),control());createRingHabitat(input);assert.equal(parent(),control());assert.deepEqual(input,options());
+});
+
+test('valid vegetation seed triangulates thin transition ears in its final physical UV chart',()=>{
+  const input=options({seed:'habitat-vegetation-fixture'}),habitat=createRingHabitat(input);
+  assert.ok(habitat.terrainGroups.length>0);
+  verifyGeometry(input,habitat);
+  for(const patch of habitat.terrainGroups)for(let index=0;index<TOP;index++){
+    assert.deepEqual(patch.vertexUV[index],[index%33,Math.floor(index/33)],'fixed macro UVs stay authoritative in reference and final states');
+  }
 });
 
 test('climate recipes remain numeric and unknown themes use temperate',()=>{
@@ -105,7 +125,7 @@ test('one connected height grid replaces separate mountain hulls and has real gr
   const input=options(),habitat=createRingHabitat(input);assert.equal(habitat.terrainGroups.length,32);
   let highest=0,relief=0,areaCoverage=0;
   for(const group of habitat.terrainGroups){
-    assert.equal(group.vertices.length,606);assert.equal(group.faces.length,1208);assert.equal(group.bodies,undefined);
+    assert.ok(group.vertices.length<=2048&&group.faces.length<=4096);assert.equal(group.bodies,undefined);
     const heights=group.vertices.slice(0,TOP).map(v=>{const p=world(group,v);return input.radius-input.radius*input.thickness-Math.hypot(p[0],p[2]);});
     highest=Math.max(highest,...heights);
     for(let y=1;y<16;y++)for(let x=1;x<32;x++){
@@ -116,7 +136,8 @@ test('one connected height grid replaces separate mountain hulls and has real gr
     areaCoverage+=angleDistance(Math.atan2(a[2],a[0]),Math.atan2(b[2],b[0]));
     // The top grid is one shared-index disk: each interior vertex has a
     // complete neighborhood, rather than eight overlapping convex shells.
-    const used=new Set(group.faces.slice(0,1024).flat());assert.equal(used.size,TOP);
+    const logical=group.faces.slice(0,1024).map((face,index)=>group.refinedFaces.find(r=>r.face===index)?.base??face);
+    const used=new Set(logical.flat());assert.equal(used.size,TOP);
   }
   assert.ok(highest>1500&&highest<=3000);assert.ok(relief>300,'many real non-flat shoulder vertices');
   assert.ok(areaCoverage/TAU>.2&&areaCoverage/TAU<.8);
@@ -169,11 +190,63 @@ test('topGrid identifies the actual shared top vertices and triangles for surfac
       const a=row*grid.columns+column,b=a+1,c=a+grid.columns,d=c+1;
       const pair=((row*(grid.columns-1))+column)*2;
       const expected=(column+row)%2?[[a,b,d],[a,d,c]]:[[a,b,c],[b,d,c]];
-      assert.deepEqual(group.faces.slice(pair,pair+2),expected,'surface consumers interpolate the exact physical triangle diagonal');
+      const logical=group.faces.slice(pair,pair+2).map((face,side)=>group.refinedFaces.find(r=>r.face===pair+side)?.base??face);
+      assert.deepEqual(logical,expected,'surface consumers retain the original triangle domain and use refined metadata for its actual faces');
     }
     assert.equal((grid.columns-1)*(grid.rows-1)*2,1024);
     assert.equal(grid.columns*grid.rows,561);
   }
+});
+
+test('conforming microgeometry preserves a single projected surface, fixed boundaries and natural rear contact',()=>{
+  const habitat=createRingHabitat(options());let finer=0;
+  for(const patch of habitat.terrainGroups)for(const [rock,refined] of patch.refinedFaces.entries()){
+    assert.equal(refined.faces.length,1059);
+    const ids=[...new Set(refined.faces.flatMap(index=>patch.faces[index]))],boundary=new Map();
+    const base=refined.base.map(index=>patch.vertices[index]),n=cross(sub(base[1],base[0]),sub(base[2],base[0])),size=Math.hypot(...n);for(let axis=0;axis<3;axis++)n[axis]/=size;
+    const level=index=>{
+      const p=patch.vertices[index],x=patch.center[0]+p[0],z=patch.center[2]+p[2],r=Math.hypot(x,z);
+      return dot(sub(p,base[0]),n)/(-(n[0]*x+n[2]*z)/r);
+    };
+    for(const index of ids){
+      const p=patch.vertices[index],uv=patch.vertexUV[index],grid=patch.topGrid;
+      let angle=Math.atan2(patch.center[2]+p[2],patch.center[0]+p[0]);angle+=Math.round(((grid.minAngle+grid.maxAngle)*.5-angle)/TAU)*TAU;
+      assert.ok(Math.abs(uv[0]-(angle-grid.minAngle)/(grid.maxAngle-grid.minAngle)*32)<1e-10,'UV follows final physical angle after normal displacement');
+      assert.ok(Math.abs(uv[1]-(patch.center[1]+p[1]-grid.minY)/(grid.maxY-grid.minY)*16)<1e-10);
+      const h=level(index),kind=patch.surfaceKinds[index];
+      if(Math.abs(h)<1e-6)assert.equal(kind,0);
+      if(kind===1)assert.ok(h>0);else assert.ok(h<=6+1e-6);
+    }
+    let area=0;
+    for(const index of refined.faces){
+      const face=patch.faces[index],[a,b,c]=face.map(i=>patch.vertexUV[i]);
+      const signed=((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]))/2;assert.ok(signed>0);area+=signed;
+      for(let edge=0;edge<3;edge++){const a=face[edge],b=face[(edge+1)%3],key=a<b?`${a},${b}`:`${b},${a}`;boundary.set(key,(boundary.get(key)??0)+1);}
+      if(face.every(i=>patch.surfaceKinds[i]===1)){
+        const [a,b,c]=face.map(i=>patch.vertices[i]),physical=Math.hypot(...cross(sub(b,a),sub(c,a)))/2;
+        assert.ok(physical<625,'interior rock facets actually resolve the old large planes');finer++;
+      }
+    }
+    const uv=refined.base.map(index=>patch.vertexUV[index]),expected=((uv[1][0]-uv[0][0])*(uv[2][1]-uv[0][1])-(uv[1][1]-uv[0][1])*(uv[2][0]-uv[0][0]))/2;
+    assert.ok(Math.abs(area-expected)<1e-8);
+    const outer=Array.from(boundary).filter(([,count])=>count===1).map(([key])=>key).sort();
+    const wanted=refined.base.map((a,index)=>{const b=refined.base[(index+1)%3];return a<b?`${a},${b}`:`${b},${a}`;}).sort();assert.deepEqual(outer,wanted,'shared midpoint splits cannot leave any interior T boundary');
+    const coarse=Array.from({length:49},(_,index)=>579+rock*49+index);
+    for(const index of coarse.slice(0,24)){assert.ok(Math.abs(level(index))<1e-6);assert.equal(patch.surfaceKinds[index],0);}
+    const heights=coarse.slice(24,39).map(level),maximum=Math.max(...ids.map(level));let run=0,longest=0;
+    for(let index=0;index<30;index++){run=heights[index%15]<=maximum*.05?run+1:0;longest=Math.max(longest,run);}
+    assert.ok(longest>=4,'microgeometry cannot pull the original natural rear into a pedestal rim');
+    const controls=coarse.map(level),controlMaximum=Math.max(...controls);
+    assert.ok(controls.slice(24).filter(height=>height>controlMaximum*.85).length<=6,'the main roof has a high/low profile rather than a broad equal-height cap');
+    let frontCut=false;
+    for(let sector=0;sector<3;sector++){
+      const wall=24+sector*5,inside=39+sector*3,left=24+(sector*5+14)%15,right=24+(sector*5+1)%15;
+      if(Math.abs(controls[wall])<1e-5&&Math.abs(controls[inside])<1e-5&&Math.abs(controls[48])<1e-5
+        &&Math.min(controls[left],controls[right])>controlMaximum*.08)frontCut=true;
+    }
+    assert.equal(frontCut,true,'one actual zero-height cut reaches the front rim between two raised ridges');
+  }
+  assert.ok(finer>1000);
 });
 
 test('different gaps across wrap reject entire continuous patches',()=>{
