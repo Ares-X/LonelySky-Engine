@@ -94,6 +94,34 @@ function opticalFixture(options) {
   return { camera, group, scene, near, remote, gas, update, renderer: new OpticalRendererProbe() };
 }
 
+test('cloud-map metadata belongs to its instance and remains copied for lazily created slots', () => {
+  for(const mean of [null,[],[1,1],Array(3),[1,1,1,1],[0,1,1],[-1,1,1],[NaN,1,1],[Infinity,1,1]])
+    assert.throws(()=>createCosmicBodies({cloudColorMean:mean}),RangeError);
+  const image=new THREE.DataTexture(new Float32Array([.2,.4,.7,1]),1,1,THREE.RGBAFormat,THREE.FloatType);
+  const supplied=[2,.7,.3],original=supplied.slice();
+  const first=fixture('gas-giant',{cloudTexture:image,cloudColorMean:supplied});
+  const second=fixture('gas-giant',{cloudTexture:image,cloudColorMean:[.9,.5,.8]});
+  const legacy=fixture('gas-giant',{cloudTexture:image});
+  let disposed=0;image.addEventListener('dispose',()=>disposed++);
+  try{
+    supplied[0]=NaN;supplied[1]=0; // caller mutation before even the first slot
+    first.update();second.update();legacy.update();
+    const a=first.group.children[0].material.uniforms,b=second.group.children[0].material.uniforms;
+    assert.equal(a.uClouds.value,image);assert.equal(b.uClouds.value,image);
+    assert.deepEqual(a.uCloudColorMean.value.toArray(),original,'metadata was captured at the resource boundary');
+    assert.deepEqual(b.uCloudColorMean.value.toArray(),[.9,.5,.8],'arbitrary external maps use caller calibration, with no asset-specific mean');
+    assert.deepEqual(legacy.group.children[0].material.uniforms.uCloudColorMean.value.toArray(),[1,1,1]);
+    a.uCloudColorMean.value.set(9,8,7);
+    const other={...first.body,id:'second-gas',center:[-2000000,30000,-4000000]};
+    first.group.userData.update({bodies:[first.body,other],camera:first.camera,viewportHeight:720});
+    assert.deepEqual(first.group.children[2].material.uniforms.uCloudColorMean.value.toArray(),original,'a new slot copies the constructor snapshot, not caller or prior-slot mutations');
+    assert.deepEqual(b.uCloudColorMean.value.toArray(),[.9,.5,.8],'another instance remains independent');
+  }finally{
+    first.group.userData.dispose();second.group.userData.dispose();legacy.group.userData.dispose();
+    assert.equal(disposed,0,'cloud image remains borrowed');image.dispose();
+  }
+});
+
 test('physical solids carry the catalogue bounds and every independent breach into the shader', () => {
   const { group, body, update } = fixture();
   try {

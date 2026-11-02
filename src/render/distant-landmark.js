@@ -157,6 +157,7 @@ float plasmaCast(vec3 origin,vec3 ray,out float nearest){
 export const COSMIC_BODY_SURFACE_GLSL = /* glsl */`
 uniform sampler2D uSurface,uClouds,uStellar;
 uniform bool uHasSurface,uHasClouds,uHasStellar;
+uniform vec3 uCloudColorMean;
 uniform sampler2D uHabitatRockColor,uHabitatRockNormal,uHabitatGroundColor,uHabitatGroundNormal;
 uniform bool uHasHabitatMaterials;
 uniform vec2 uHabitatMaterialTileSize;
@@ -230,7 +231,9 @@ vec3 ringSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance){
 ${COSMIC_SPHERE_SURFACE_GLSL}
 `;
 
-export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, stellarTexture = null, habitatMaterials = null } = {}) {
+// cloudColorMean is copied numeric metadata, validated at createCosmicBodies.
+// Its unit default preserves low-level callers with uncalibrated modulation maps.
+export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, cloudColorMean = [1,1,1], stellarTexture = null, habitatMaterials = null } = {}) {
   // This optional set is borrowed from the embedding app. The public engine
   // retains its procedural material path without game-owned image assets.
   // The slot owns this numeric metadata texture. Its three materials share it;
@@ -265,6 +268,7 @@ export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null,
     uPlasmaAxes: { value: Array.from({ length: 3 }, () => new THREE.Vector3()) }, uPlasmaRadii: { value: Array.from({ length: 3 }, () => new THREE.Vector2(1, 1)) },
     uSurface: { value: surfaceTexture }, uHasSurface: { value: Boolean(surfaceTexture) },
     uClouds: { value: cloudTexture }, uHasClouds: { value: Boolean(cloudTexture) },
+    uCloudColorMean: { value: new THREE.Vector3().fromArray(cloudColorMean) },
     uStellar: { value: stellarTexture }, uHasStellar: { value: Boolean(stellarTexture) },
   };
 }

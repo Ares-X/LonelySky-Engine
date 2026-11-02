@@ -177,6 +177,7 @@ export function createRingHabitatTemporal({geometry,vertexShader,rawFragmentShad
     resolveUniforms.uTemporalPrevious.value=resolveUniforms.uTemporalPreviousMetadata.value=null;
     presentationUniforms.uTemporalHistory.value=presentationUniforms.uTemporalMetadata.value=null;
     stats.targets=stats.resourceBytes=stats.width=stats.height=stats.historyFrames=0;stats.resets++;
+    stats.status='ready';stats.reason=null;
   }
   function bind(uniforms,key){
     if(disposed)throw new Error('Cannot bind disposed habitat temporal reconstruction');

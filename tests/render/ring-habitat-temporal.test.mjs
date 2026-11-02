@@ -124,7 +124,9 @@ test('resize, selected body replacement, exit, reversed-depth change and camera 
     renderer.capabilities.reversedDepthBuffer=true;owner.prepare(renderer,161,100,camera);assert.notEqual(renderer.draws.at(-2).target,beforeMotion);assert.equal(owner.stats.historyFrames,1);
     const beforeTurn=renderer.draws.at(-2).target;uniforms.uCameraRotation.value.setFromMatrix4(new THREE.Matrix4().makeRotationY(Math.PI));
     owner.prepare(renderer,161,100,camera);assert.notEqual(renderer.draws.at(-2).target,beforeTurn);assert.equal(owner.stats.historyFrames,1);
+    assert.equal(owner.stats.status,'active');
     owner.clear();assert.equal(owner.stats.targets,0);assert.equal(owner.stats.resourceBytes,0);assert.equal(owner.material.uniforms.uTemporalHistory.value,null);
+    assert.equal(owner.stats.status,'ready','leaving the volume cannot report active accumulation without targets');assert.equal(owner.stats.historyFrames,0);assert.equal(owner.stats.reason,null);
     owner.prepare(renderer,161,100,camera);assert.equal(renderer.draws.at(-2).phase,0);
   }finally{owner.dispose();geometry.dispose();uniforms.uSceneDepth.value.dispose();}
 });

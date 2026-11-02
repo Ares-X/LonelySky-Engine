@@ -74,6 +74,13 @@ complexes, uneven arm widths and small star-forming regions. Dust reduces the
 galaxy's own emission; it does not cover unrelated foreground geometry or sky.
 Descriptors, addresses, particle positions and quality prefixes are unchanged.
 
+The black-hole disk's emission texture uses three correlated, angularly periodic
+polar noise fields, sheared by the existing differential phase. This removes
+the former sine bands and folded-angle checker pattern. The ray solver,
+temperature palette, Doppler approximation and radiance shoulder are unchanged;
+the stationary texture is not an accretion-fluid simulation. Matching the
+noise-ensemble mean does not conserve the finite rendered annulus's brightness.
+
 Nebula volumes fade to zero before their bounds, use one mip-filtered 64-cubed
 noise texture, directional ray/pixel footprints and paired Gauss samples within
 the existing 16/32/48-step budgets. Extinction follows the world-space optical
@@ -209,7 +216,7 @@ API's `starBufferBytes` definition when accounting for the additional point data
 ## Physical cosmic surfaces
 
 The optional Three.js entry exports `createCosmicBodies({surfaceTexture,
-cloudTexture, stellarTexture})`. Its group has `userData.update({bodies, camera,
+cloudTexture, cloudColorMean, stellarTexture})`. Its group has `userData.update({bodies, camera,
 viewportHeight, pixelRatio})` and `userData.dispose()`. Each input supplies
 `id`, `kind` (`ring`, `gas-giant`, `dark-world`, `stellar-giant`, or `moon`),
 `radius`, world-to-local orthonormal `frame`, camera-relative **physical** `center`,
@@ -222,6 +229,26 @@ Translucent gas rings and stellar prominences have separate depth-tested passes.
 The host samples orbital descriptors at its simulation time before updating
 moving moon surfaces. Rotating a moon's local frame towards its parent can keep
 its material phase tidally locked without changing the sphere's collision.
+
+For gas surfaces, a supplied cloud map owns the macro belts and vortices; the
+procedural palette contributes only its fixed tint-dependent mean. The host may
+provide `cloudColorMean: [r,g,b]`, three finite positive linear values measuring
+the map's spherical-area mean **after** the existing `.48` multiplier and
+`exp(1.6*edge)` response. This is not the raw image RGB mean. Metadata is validated
+and copied once at construction, before resources are acquired; later slots
+receive independent vectors. Omission uses `[1,1,1]`, the neutral metadata for
+uncalibrated modulation maps, not an inferred calibration. Values above one are
+allowed. The engine never derives asset-specific means or owns the borrowed map.
+The normalization preserves the reference macro mean when the host supplies
+matching metadata; geographic warping, finite phase statistics and dynamic
+filtering prevent a claim of exact conservation for arbitrary maps or views.
+The no-map procedural path and lighting remain unchanged. With a map bound,
+supplemental close-detail contrast follows its geographic contour support;
+quiet mapped interiors no longer receive an unconditional procedural overlay.
+
+Retiring ring-atmosphere temporal targets clears history and returns the owner
+to `ready`. Leaving an active ring for a non-ring view must not leave an
+`active` status attached to zero history samples and no targets.
 
 Surface detail is fixed in body space and filtered by projected footprint.
 Ring mountains use the same retained triangles/BVH for rendering and collision;

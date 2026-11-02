@@ -31,11 +31,15 @@ float hash(vec2 p) {
   p += dot(p, p + 45.32);
   return fract(p.x * p.y);
 }
-float noise(vec2 p) {
+// Periodic in angle, without folding the angular coordinate through sin/cos.
+// Wrapping both angular lattice rows makes the atan seam share values/slopes.
+float polarNoise(vec2 p, float angularPeriod) {
   vec2 i = floor(p), f = fract(p);
   f = f * f * (3.0 - 2.0 * f);
-  return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
-    mix(hash(i + vec2(0, 1)), hash(i + 1.0), f.x), f.y);
+  float row = mod(i.y, angularPeriod);
+  float nextRow = mod(i.y + 1.0, angularPeriod);
+  return mix(mix(hash(vec2(i.x, row)), hash(vec2(i.x + 1.0, row)), f.x),
+    mix(hash(vec2(i.x, nextRow)), hash(vec2(i.x + 1.0, nextRow)), f.x), f.y);
 }
 
 vec3 sky(vec3 localDirection) {
@@ -54,11 +58,18 @@ vec3 diskEmission(vec3 p, vec3 lightDirection) {
   float angle = atan(dot(p, DISK_Y), dot(p, DISK_X));
   float omega = 1.25 / pow(r, 1.5);
   float flow = angle - uTime * omega + uSeed;
-  // Differential rotation stretches irregular bright knots into fine spiral lanes.
-  float broad = noise(vec2(r * 3.6, sin(flow) * 3.0 + cos(flow) * 2.0));
-  float lane = sin(r * 46.0 + flow * 4.0 + broad * 5.0);
-  float fine = sin(r * 113.0 - flow * 9.0 + broad * 8.0);
-  float texture = 0.52 + 0.29 * broad + 0.14 * lane + 0.055 * fine;
+  // Visual emission texture, not a fluid solver. Differential flow shears
+  // azimuthally elongated patches; gentle winding and correlated offsets
+  // avoid the former pure sine rings and folded-angle checker pattern.
+  float turn = flow / (2.0 * PI);
+  float winding = log(r / 2.8);
+  float broad = polarNoise(vec2(r * 3.6, turn * 6.0 + winding * 0.35), 6.0);
+  float lane = polarNoise(vec2(r * 11.3 + (broad - 0.5) * 1.3 + 37.1,
+    turn * 13.0 + winding * 0.6 + (broad - 0.5) * 0.6), 13.0);
+  float fine = polarNoise(vec2(r * 23.7 + (lane - 0.5) * 1.1 + 61.7,
+    turn * 29.0 + winding * 1.1 + (broad - 0.5) * 0.4), 29.0);
+  // Same expected mean (0.665) and analytic bounds [0.325, 1.005].
+  float texture = 0.665 + 0.29 * (broad - 0.5) + 0.28 * (lane - 0.5) + 0.11 * (fine - 0.5);
   float heat = pow(2.8 / max(r, 2.8), 1.65);
   vec3 tint = mix(vec3(1.0, 0.17, 0.018), vec3(1.0, 0.64, 0.22), heat);
   tint = mix(tint, vec3(1.0, 0.94, 0.77), smoothstep(0.6, 1.0, heat));

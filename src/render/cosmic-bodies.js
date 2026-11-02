@@ -243,6 +243,14 @@ function screenBounds(body, camera, viewRotation, out) {
  * and are released together. The caller owns that bounded catalogue query.
  */
 export function createCosmicBodies(options = {}) {
+  // Validate/copy once before resource acquisition. Later slots must not read
+  // mutable caller metadata or repeat validation during catalogue updates.
+  const cloudColorMean=options.cloudColorMean===undefined?[1,1,1]:options.cloudColorMean;
+  if(!Array.isArray(cloudColorMean)||cloudColorMean.length!==3)
+    throw new RangeError('Cloud material mean must contain three finite positive linear values');
+  for(const value of cloudColorMean)if(!Number.isFinite(value)||value<=0)
+    throw new RangeError('Cloud material mean must contain three finite positive linear values');
+  const materialOptions={...options,cloudColorMean:cloudColorMean.slice()};
   // The embedding app owns optional image maps. Reject an incomplete set at
   // this public boundary, before acquiring shared textures or GPU owners.
   const habitatMaterials=options.habitatMaterials;
@@ -286,7 +294,7 @@ export function createCosmicBodies(options = {}) {
   let temporalEntry=null;
   const entries = [];
   const createEntry = () => {
-    const uniforms = cosmicBodyUniforms(options);
+    const uniforms = cosmicBodyUniforms(materialOptions);
     uniforms.uHabitatCloudNoise.value=emptyCloudNoise.texture;
     uniforms.uHabitatCloudNormalizer.value=emptyCloudNoise.normalizer;
     uniforms.uHabitatWeatherMap.value=emptyWeather.texture;

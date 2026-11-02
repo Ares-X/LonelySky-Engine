@@ -116,7 +116,13 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
       cloudLuminance=dot(observed,vec3(.2126,.7152,.0722));
       float edge=cloudLuminance-dot(coarse,vec3(.2126,.7152,.0722));
       cloudEdge=smoothstep(.008,.05,abs(edge));
-      albedo=mix(albedo,observed*.48*exp(edge*1.6),.62);
+      // The map owns macro belts/vortices; retain the former procedural
+      // palette's body-area phase-ensemble mean in a fixed tint-dependent gain.
+      // The host owns the map's mean after .48 scaling and edge response;
+      // this finite reference is not exact conservation at every phase/LOD.
+      vec3 macroMean=uTint*vec3(0.3227605356,0.3084033633,0.2940461910)+vec3(0.0915005634,0.0856601019,0.0739791789);
+      vec3 mapGain=vec3(.62)+.38*macroMean/uCloudColorMean;
+      albedo=observed*.48*exp(edge*1.6)*mapGain;
     }
     // Recover the map's contour direction on the sphere from its surface
     // derivatives. A uniform cloud patch has no preferred direction; the
@@ -143,10 +149,10 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
       +filteredBodyNoise(flow/160.+tangent*.8,footprint/160.)*.25
       +filteredBodyNoise(flow/160.-tangent*.8,footprint/160.)*.25-.5;
     float wisp=filteredBodyNoise(flow/12.+seed,footprint/12.)-.5;
-    // Resolved cloud layers keep bounded linear contrast. Quiet cloud interiors
-    // reveal their own billows; map edges admit more contrast. Unresolved bands
-    // fade to their actual mean without exponential brightening.
-    albedo*=1.+mix(.55,1.,cloudEdge)*(cloudSheet*.6+cloudFold*.25+filament*.15+wisp*.025);
+    // The map retains calm interiors; only its geographic contours admit
+    // supplemental shear detail. The no-map material keeps its original
+    // procedural layers. Unresolved bands still fade to their actual mean.
+    albedo*=1.+(uHasClouds?cloudEdge:.55)*(cloudSheet*.6+cloudFold*.25+filament*.15+wisp*.025);
     float shadow=0.;
     if(uRinged){vec3 hit;float t;shadow=gasRingCast(point+normal*.000001,uLight,hit,t);}
     return albedo*(.009+pow(max(ndl,0.),1.12)*1.18)*(1.-shadow*.8)+uTint*pow(1.-facing,5.)*max(ndl,0.)*.018;
