@@ -176,7 +176,7 @@ test('all three decorative limb/needle geometries are closed, outward, finite an
     update();
     for(let detail=0;detail<3;detail++){
     const g=group.children[detail].geometry,p=g.attributes.position,n=g.attributes.normal,gn=g.attributes.geometricNormal,parts=g.attributes.treePart;
-    assert.equal(p.count%3,0);assert.ok(p.count/3<=[196,2500,10000][detail]);
+    assert.equal(p.count%3,0);assert.ok(p.count/3<=[800,2500,10000][detail]);
     if(detail===1)assert.ok(p.count/3>=1500,'readable crowns use the requested middle-detail geometry budget');
     if(detail===2)assert.ok(p.count/3>=6000,'near crowns retain their explicitly requested fine geometry');
     const edges=new Map(),a=new THREE.Vector3(),b=new THREE.Vector3(),c=new THREE.Vector3(),ab=new THREE.Vector3(),ac=new THREE.Vector3(),cross=new THREE.Vector3();
@@ -208,17 +208,27 @@ test('all three decorative limb/needle geometries are closed, outward, finite an
       assert.equal(count,2,'each decorative component has a closed surface');assert.equal(direction,0,'shared edges have opposite winding');
       parents[owner(faces[0])]=owner(faces[1]);
     }
-    const volumes=new Map(),areas=new Map(),leafComponents=new Set();
+    const volumes=new Map(),areas=new Map(),heightBounds=new Map(),leafComponents=new Set();
     for(let i=0;i<faceVolumes.length;i++){
       const component=owner(i);volumes.set(component,(volumes.get(component)??0)+faceVolumes[i]);areas.set(component,(areas.get(component)??0)+faceAreas[i]);
-      if(parts.getX(i*3)===1)leafComponents.add(component);
+      if(parts.getX(i*3)===1){
+        leafComponents.add(component);
+        const bounds=heightBounds.get(component)??[Infinity,-Infinity];
+        for(let vertex=0;vertex<3;vertex++){const y=p.getY(i*3+vertex);bounds[0]=Math.min(bounds[0],y);bounds[1]=Math.max(bounds[1],y);}
+        heightBounds.set(component,bounds);
+      }
     }
     assert.ok(volumes.size>1);for(const signedVolume of volumes.values())assert.ok(signedVolume>0,'every closed decorative component winds outward');
     const bulk=[...leafComponents].filter(component=>volumes.get(component)/Math.pow(areas.get(component),1.5)>=.05);
-    assert.ok(bulk.length<=1,'only the continuous crown core is volumetric; outer needle sprays remain thin');
-    if(detail===0)assert.equal(leafComponents.size,1,'far LOD keeps a single complete crown envelope rather than sparse plates');
+    if(detail===0){
+      assert.ok(leafComponents.size>1,'far crown has overlapping solid branch lobes rather than one exposed cone');
+      assert.equal(bulk.length,leafComponents.size,'every far-crown component retains real volume rather than sparse thin sprays');
+      assert.ok([...heightBounds.values()].some(([low,high])=>high-low>=.75),'one closed continuous crown body spans most of the tree height');
+    }else{
+      assert.ok(bulk.length<=1,'only the continuous crown core is volumetric; outer needle sprays remain thin');
+    }
     assert.ok(volume>0);assert.ok(trunk>0&&crown>trunk);assert.equal(minY,0);assert.equal(maxY,1);
-    assert.ok(smoothLeaves>crown*.5,'needle-spray shading follows bowed fans, while separate physical normals retain true facets');
+    if(detail>0)assert.ok(smoothLeaves>crown*.5,'needle-spray shading follows bowed fans, while separate physical normals retain true facets');
     assert.ok(maxRadius<.36,'expanded overlapping sprays remain inside the bounded tree/fade reserve');
     assert.equal(g.attributes.iRoot.array.length,4096*3);assert.equal(g.attributes.iShape.array.length,4096*4);
     // Geometry is built once; neither camera updates nor tile rebuilds replace it.
@@ -536,7 +546,7 @@ test('atlas sprays cover the complete twig rectangle without mapping trunks or c
         const trianglesPerSpray=detail===1?20:24,sprays=mapped/trianglesPerSpray;
         assert.ok(mapped>0);assert.ok(Math.abs(uvArea-sprays*2)<1e-4,'both broad sides span the full atlas rectangle; the old concave fan cannot clip twig tips');
       }
-      assert.ok(p.count/3<=[196,2000,7472][detail],'UV support does not add geometry');
+      assert.ok(p.count/3<=[800,2000,7472][detail],'UV support does not add geometry');
       const array=uv.array;update();assert.equal(g.attributes.treeUV.array,array,'UVs remain static through warm updates');
     }
   }finally{group.userData.dispose();color.dispose();alpha.dispose();}

@@ -250,6 +250,14 @@ Retiring ring-atmosphere temporal targets clears history and returns the owner
 to `ready`. Leaving an active ring for a non-ring view must not leave an
 `active` status attached to zero history samples and no targets.
 
+Far habitat trees retain an opaque continuous inner crown with overlapping,
+closed branch whorls, rather than one exposed cone or sparse alpha plates.
+The low mesh has 800 triangles; middle and high retain their original 2000 and
+7472 triangles. Instance identities, root positions, ranges, LOD coverage and
+shared shadow geometry are unchanged. This increases the low-mesh vertex work
+from 196 triangles and is a visual-quality cost, not a performance optimization.
+The whorls are decorative geometry, without tree collisions or growth physics.
+
 Surface detail is fixed in body space and filtered by projected footprint.
 Ring mountains use the same retained triangles/BVH for rendering and collision;
 additional material normals do not displace that surface. Marine shorelines

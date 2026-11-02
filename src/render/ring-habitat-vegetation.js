@@ -337,11 +337,53 @@ function createTreeGeometry(detail,instances,foliageAspect){
       sprayUV(cx,cy,cz,length,width);
     }
   };
+
+  // Low silhouettes keep an opaque connected inner crown. Overlapping closed
+  // branch-wheel lobes supply the outer mass, true notches and stepped edges;
+  // these are decorative geometry, not a branch-growth or collision model.
+  const lowWhorledCrown=()=>{
+    crownMass(7,8,.56);
+    const heights=[.235,.345,.455,.565,.675,.785,.89];
+    const sourceHeights=[.18,.27,.37,.48,.59,.70,.80,.89,.96];
+    const sourceRadii=[.11,.205,.195,.17,.148,.113,.085,.055,.018];
+    const ring=new Float64Array(36);
+    for(let level=0;level<heights.length;level++){
+      const y=heights[level];let section=0;
+      while(section<sourceHeights.length-2&&sourceHeights[section+1]<y)section++;
+      const t=(y-sourceHeights[section])/(sourceHeights[section+1]-sourceHeights[section]);
+      const radius=(sourceRadii[section]+(sourceRadii[section+1]-sourceRadii[section])*t)*1.12;
+      const rotation=level*2.399963+(cellHash(level,0,0x27b591,13)-.5)*.40;
+      for(let member=0;member<4;member++){
+        const h=cellHash(level,member,0x27b591,31),angle=rotation+member*TAU/4+(h-.5)*.16;
+        const dx=Math.cos(angle),dz=Math.sin(angle),reach=radius*(.92+.14*h);
+        const cy=y+(cellHash(level,member,0x27b591,53)-.5)*.025;
+        const depth=(.052-.014*level/6)*(.90+.20*cellHash(level,member,0x27b591,71));
+        for(let section=0;section<2;section++)for(let side=0;side<6;side++){
+          const theta=side*TAU/6,along=section?.72:.25;
+          const across=Math.cos(theta)*reach*(section?.66:.45),vertical=Math.sin(theta)*depth*(section?1.:.87);
+          const index=(section*6+side)*3;
+          ring[index]=dx*reach*along-dz*across;
+          ring[index+1]=cy+(section?-.025:.018)+vertical;
+          ring[index+2]=dz*reach*along+dx*across;
+        }
+        const inside=[dx*reach*.01,cy+.025,dz*reach*.01],tip=[dx*reach*1.04,cy-.045,dz*reach*1.04];
+        for(let side=0;side<6;side++){
+          const next=(side+1)%6,a=side*3,b=next*3,A=(6+side)*3,B=(6+next)*3;
+          triangle(ring[a],ring[a+1],ring[a+2],ring[A],ring[A+1],ring[A+2],ring[B],ring[B+1],ring[B+2],1);
+          triangle(ring[a],ring[a+1],ring[a+2],ring[B],ring[B+1],ring[B+2],ring[b],ring[b+1],ring[b+2],1);
+          triangle(inside[0],inside[1],inside[2],ring[a],ring[a+1],ring[a+2],ring[b],ring[b+1],ring[b+2],1);
+          triangle(tip[0],tip[1],tip[2],ring[B],ring[B+1],ring[B+2],ring[A],ring[A+1],ring[A+2],1);
+        }
+      }
+    }
+  };
+
   // Near and middle crowns put their detail budget into many overlapping
   // small sprays around actual limbs. The core only closes interior gaps;
-  // a large, exposed smooth cone is reserved for sub-64-pixel far silhouettes.
+  // the far model instead closes its mass with overlapping branch-wheel lobes.
   limb(0,0,0,0,.985,0,.017,.0025,detail===2?6:detail===1?5:4);
-  crownMass(detail===0?9:detail===1?7:6,10,detail===0?1.:detail===1?.42:.34);
+  if(detail===0)lowWhorledCrown();
+  else crownMass(detail===1?7:6,10,detail===1?.42:.34);
   // Keep the existing branch/spray counts, but arrange real limbs into uneven
   // groups instead of a uniformly rising spiral. Each group has an asymmetric
   // opening; shorter terminal sprays leave gaps between neighbouring groups.
