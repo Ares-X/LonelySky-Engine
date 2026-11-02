@@ -32,7 +32,8 @@ function perimeter(nx,ny,offset=0){
   for(let y=ny-1;y>0;y--)result.push(offset+y*nx);
   return result;
 }
-function triangulateRockSector(polygon,uv,faces,metric,vertices,center){
+function triangulateRockSector(polygon,uv,faces,metric,vertices,center,straightEdges){
+  const collinear=(a,b,c)=>{const edge=straightEdges.get(a);return edge!==undefined&&straightEdges.get(b)===edge&&straightEdges.get(c)===edge;};
   // A sector between nested ledges is a simple concave polygon. Clipping
   // ears keeps every diagonal inside it; a polar zipper can fold when one
   // ring has only three corners and the next has twelve irregular points.
@@ -40,6 +41,18 @@ function triangulateRockSector(polygon,uv,faces,metric,vertices,center){
     let best=-1,bestScore=Infinity,bestA=0,bestB=0,bestC=0;
     for(let at=0;at<polygon.length;at++){
       const ia=polygon[(at+polygon.length-1)%polygon.length],ib=polygon[at],ic=polygon[(at+1)%polygon.length];
+      // Known straight polygon edges cannot become false ears through atan2 roundoff.
+      if(collinear(ia,ib,ic))continue;
+      // Retain area in the remaining polygon at every size, including a fan
+      // whose only point off this straight edge would otherwise be removed.
+      let remainingEdge,remainingStraight=true;
+      for(let index=0;index<polygon.length;index++){
+        if(index===at)continue;
+        const edge=straightEdges.get(polygon[index]);
+        if(edge===undefined||(remainingEdge!==undefined&&edge!==remainingEdge)){remainingStraight=false;break;}
+        remainingEdge=edge;
+      }
+      if(remainingStraight)continue;
       const a=uv[ia],b=uv[ib],c=uv[ic],bx=b[0]-a[0],by=b[1]-a[1],cx=c[0]-a[0],cy=c[1]-a[1],det=bx*cy-by*cx;
       if(det<=1e-12)continue;
       const p=vertices[ia],q=vertices[ib],r=vertices[ic],ux=q[0]-p[0],uy=q[1]-p[1],uz=q[2]-p[2],vx=r[0]-p[0],vy=r[1]-p[1],vz=r[2]-p[2];
@@ -285,23 +298,27 @@ function refineRockFaces(vertices,faces,vertexUV,surfaceKinds,center,inner,seed,
       const index=vertices.length;vertices.push(null);vertexUV.push(null);surfaceKinds.push(0);
       writePoint(index,x,y,h);shapePoints.push({index,x,y,h});return index;
     }
-    function fractureHeight(x,y){
-      const forward=(x*Math.cos(fracture)+y*Math.sin(fracture))/major;
+    function roofHeight(x,y){
       const along=(x*Math.cos(dip)+y*Math.sin(dip))/alongExtent,across=(-x*Math.sin(dip)+y*Math.cos(dip))/acrossExtent;
-      // An inclined sheet follows the existing slope's downhill direction.
-      // Its high and low ends remain distinct instead of saturating into a
-      // nearly level roof. This is an artistic strata shape, not geology.
-      const front=smooth(Math.max(0,Math.min(1,(forward+.25)/.55)));
-      const stratum=Math.max(0,.64-.38*along+.14*across);
-      // This ray is shared by all three control rings. Its zero-height cut
-      // therefore reaches the actual front edge, rather than being missed
-      // between sparse samples or bridged by a copied inner-wall height.
-      const fault=(-x*Math.sin(cutDirection)+y*Math.cos(cutDirection))/minor;
-      const through=Math.min(1,Math.abs(fault)/.14);
-      const secondary=.35+.65*Math.min(1,Math.abs(fault-.34)/.10);
-      return rise*front*stratum*through*secondary*(fault>0?.68:1);
+      return rise*(.64-.12*along+.07*across);
     }
-    for(const [count,lowRadius,highRadius] of [[24,.90,1.0],[15,.68,.68],[9,.18,.43]]){
+    // A convex, asymmetric block perimeter supplies long straight joint faces.
+    // It remains inside the same physical ellipse envelope, with a wide roof.
+    const block=[[-.94,-.30],[-.66,-.74],[.40,-.87],[.94,-.34],[.94,.31],[.52,.83],[-.45,.87],[-.90,.40]],straightEdges=new Map();
+    function blockRay(angle){
+      const dx=(Math.cos(angle)*Math.cos(fracture)+Math.sin(angle)*Math.sin(fracture))/major;
+      const dy=(-Math.cos(angle)*Math.sin(fracture)+Math.sin(angle)*Math.cos(fracture))/minor;
+      let radius=Infinity,edgeIndex=-1;
+      for(let edge=0;edge<block.length;edge++){
+        const a=block[edge],b=block[(edge+1)%block.length],ex=b[0]-a[0],ey=b[1]-a[1],denominator=dx*ey-dy*ex;
+        if(denominator===0)continue;
+        const distance=(a[0]*ey-a[1]*ex)/denominator,at=(a[0]*dy-a[1]*dx)/denominator;
+        if(distance>0&&at>=0&&at<=1&&distance<radius){radius=distance;edgeIndex=edge;}
+      }
+      if(edgeIndex<0)throw new Error('Block perimeter ray has no boundary');
+      return {radius,edgeIndex};
+    }
+    for(const [count,lowRadius,highRadius] of [[24,1,1],[15,.82,.82],[9,.64,.64]]){
       const indices=[],coordinates=[],perSector=count/3;
       for(let index=0;index<count;index++){
         const sector=Math.floor(index/perSector),within=index%perSector;
@@ -310,41 +327,47 @@ function refineRockFaces(vertices,faces,vertexUV,surfaceKinds,center,inner,seed,
         // Physical sectors share the real base-corner directions. Equally
         // spaced 120-degree sectors would cross on a long, thin base face.
         const wave=.5+.30*Math.cos(angle-fracture+count*.31)+.2*(random()*2-1);
-        const ellipse=major*minor/Math.hypot(minor*Math.cos(angle-fracture),major*Math.sin(angle-fracture));
-        let radius=ellipse*(lowRadius+(highRadius-lowRadius)*wave);
-        const frontInset=count===9&&Math.cos(angle-fracture)>.4&&Math.sin(angle-fracture)<.5;
-        if(frontInset){
-          // Add spatial samples near only one front fragment. All heights
-          // still come from the inclined strata/cut field, never a copied
-          // wall height that would manufacture an enclosing shelf.
-          const wall=rings[1],dx=Math.cos(angle),dy=Math.sin(angle);
-          let found=false;
-          for(let edge=0;edge<wall.coordinates.length;edge++){
-            const a=wall.coordinates[edge],b=wall.coordinates[(edge+1)%wall.coordinates.length],ex=b[0]-a[0],ey=b[1]-a[1],denominator=dx*ey-dy*ex;
-            if(Math.abs(denominator)<1e-12)continue;
-            const distance=(a[0]*ey-a[1]*ex)/denominator,along=(a[0]*dy-a[1]*dx)/denominator;
-            if(distance<=0||along< -1e-10||along>1+1e-10)continue;
-            radius=distance-Math.min(5+10*wave,distance*.35);
-            found=true;break;
-          }
-          if(!found)throw new Error('Rock ledge ray does not meet its enclosing wall');
-        }
+        const boundary=blockRay(angle),radius=boundary.radius*(lowRadius+(highRadius-lowRadius)*wave);
         const x=Math.cos(angle)*radius,y=Math.sin(angle)*radius;
         // Retain point-stream consumption so the second site's footprint
         // keeps its previous seed layout while the landform recipe changes.
         random();
         // The outer twenty-four points stay on the original slope and retain its
         // natural material. Only the compact interior is raised and bare rock.
-        const h=count===24?0:fractureHeight(x,y);
-        indices.push(addPoint(x,y,h));coordinates.push([x,y]);
+        const pointIndex=addPoint(x,y,0);
+        straightEdges.set(pointIndex,count*8+boundary.edgeIndex);
+        indices.push(pointIndex);coordinates.push([x,y]);
       }
       rings.push({indices,coordinates});
     }
-    const peak=addPoint(0,0,fractureHeight(0,0));
-    // Keep the established per-site rise while changing the main plane:
-    // normalize actual control heights once, without a clipped flat summit.
-    const heightScale=rise/Math.max(...shapePoints.map(point=>point.h));
-    for(const point of shapePoints)writePoint(point.index,point.x,point.y,point.h*heightScale);
+    let cutSector=0;
+    for(let sector=1;sector<3;sector++)if(Math.abs(angles[sector]-cutDirection)<Math.abs(angles[cutSector]-cutDirection))cutSector=sector;
+    const middle=rings[1],innerRing=rings[2],cutMiddle=cutSector*5,cutInner=cutSector*3;
+    const pointByIndex=new Map(shapePoints.map(point=>[point.index,point]));
+    for(const ring of rings.slice(1))for(const index of ring.indices){const p=pointByIndex.get(index);p.h=roofHeight(p.x,p.y);}
+    // The opposing low bank remains soil, while the inner perimeter behind it
+    // rises into a short rear cliff instead of spreading into a rounded ramp.
+    let bankStart=-1,bankScore=-Infinity;
+    for(let start=0;start<15;start++){
+      let score=0,allowed=true;
+      for(let at=0;at<4;at++){
+        const index=(start+at)%15;if(index===cutMiddle||index===(cutMiddle+14)%15||index===(cutMiddle+1)%15){allowed=false;break;}
+        const p=pointByIndex.get(middle.indices[index]);score-=Math.cos(Math.atan2(p.y,p.x)-fracture);
+      }
+      if(allowed&&score>bankScore){bankScore=score;bankStart=start;}
+    }
+    for(let at=0;at<4;at++)pointByIndex.get(middle.indices[(bankStart+at)%15]).h=0;
+    pointByIndex.get(middle.indices[cutMiddle]).h=0;
+    pointByIndex.get(innerRing.indices[cutInner]).h=0;
+    for(const at of[(cutMiddle+14)%15,(cutMiddle+1)%15])pointByIndex.get(middle.indices[at]).h*=.55;
+    pointByIndex.get(innerRing.indices[(cutInner+4)%9]).h*=.55;
+    let shoulder=null;
+    for(let at=0;at<15;at++){
+      if(at===cutMiddle||at===(cutMiddle+14)%15||at===(cutMiddle+1)%15)continue;
+      const p=pointByIndex.get(middle.indices[at]);if(p.h>0&&(!shoulder||p.h>shoulder.h))shoulder=p;
+    }
+    shoulder.h=rise;
+    for(const p of shapePoints)writePoint(p.index,p.x,p.y,p.h);
     const localFaces=[];
     let outer={indices:base};
     for(const ring of rings){
@@ -353,11 +376,24 @@ function refineRockFaces(vertices,faces,vertexUV,surfaceKinds,center,inner,seed,
         const polygon=[];
         for(let at=0;at<=outside;at++)polygon.push(outer.indices[(sector*outside+at)%outer.indices.length]);
         for(let at=0;at<=inside;at++)polygon.push(ring.indices[((sector+1)*inside-at)%ring.indices.length]);
-        triangulateRockSector(polygon,vertexUV,localFaces,metric,vertices,center);
+        triangulateRockSector(polygon,vertexUV,localFaces,metric,vertices,center,straightEdges);
       }
       outer=ring;
     }
-    for(let index=0;index<outer.indices.length;index++)localFaces.push([outer.indices[index],outer.indices[(index+1)%outer.indices.length],peak]);
+    // Triangulate the broad roof directly. The low interior point belongs only
+    // to the cleft corner, so the whole roof no longer fans into one low centre.
+    const roofFaces=[];triangulateRockSector(outer.indices.slice(),vertexUV,roofFaces,metric,vertices,center,straightEdges);
+    const cutVertex=innerRing.indices[cutInner];let notch=-1,notchArea=-1;
+    for(let at=0;at<roofFaces.length;at++)if(roofFaces[at].includes(cutVertex)){
+      const [a,b,c]=roofFaces[at].map(index=>vertexUV[index]),area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+      if(area>notchArea){notchArea=area;notch=at;}
+    }
+    const notchFace=roofFaces[notch],cutPoint=pointByIndex.get(cutVertex),other=notchFace.filter(index=>index!==cutVertex).map(index=>pointByIndex.get(index));
+    const peak=addPoint(cutPoint.x*.86+(other[0].x+other[1].x)*.07,cutPoint.y*.86+(other[0].y+other[1].y)*.07,0);
+    for(let at=0;at<roofFaces.length;at++){
+      const [a,b,c]=roofFaces[at];
+      if(at===notch)localFaces.push([a,b,peak],[b,c,peak],[c,a,peak]);else localFaces.push([a,b,c]);
+    }
     const actual=[candidate.face];faces[candidate.face]=localFaces[0];
     for(let index=1;index<localFaces.length;index++){actual.push(faces.length);faces.push(localFaces[index]);}
     const record={face:candidate.face,base,faces:actual};refined.push(record);

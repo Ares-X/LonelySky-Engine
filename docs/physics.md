@@ -288,12 +288,15 @@ and 3270 faces, within the shared 2048-vertex/4096-face/2048-node transport capa
 A fixed fixture observed 2047 nodes. The original three boundary edges and
 24-point natural transition remain unsplit. Outcrop footprint-diameter caps
 are 120--240 world units, further limited
-by the supporting face's inradius; the rise parameter is 50--120 units, scaled
-by the local profile. Outer transition vertices retain surface kind 0; raised
-interior vertices use kind 1 for exposed rock. Only the front fracture contains
-local 5--15-unit ledges. An inclined sheet and a through-cut front rim replace
-the former near-level top cap; its rear reconnects to the original slope and restores
-natural material on zero/low relief. The top sampler, GPU intersections
+by the supporting face's inradius; the rise parameter is 50--120 units.
+An asymmetric polygonal perimeter, short rising rim and broad inclined roof
+form a block-like outcrop. The roof is triangulated directly; a low interior
+point splits only the cleft corner, instead of pulling every roof face into
+one low centre. The low opposite bank reconnects to natural soil behind a
+short rear wall. Outer transition vertices retain surface kind 0; raised
+interior vertices use kind 1 for exposed rock. Ear clipping retains at least
+one point off any known straight boundary in the remaining polygon, including
+when more than four points remain. The top sampler, GPU intersections
 and CCD consume these same retained faces and metadata. Sites crossing a core
 gap or unable to attach inside the original bounds are omitted. Terrain extends
 toward the hollow interior, with its base buried in the core. The hollow center
@@ -308,10 +311,12 @@ full amplitude or eight bisections, checking all incident faces for at least
 trial restores the last verified position. This retains a radial graph on thin
 faces; it does not promise 3--8-unit displacement everywhere. Constructor-local
 workspaces use at most 23,686 bytes per site and are not retained by the mesh.
-In the fixed catalogue, median added-vertex displacement rose from .707 to
-1.658 units; three paired warm constructions rose from 202.46 to 221.72 ms.
-This is a bounded construction quality cost, not an FPS, allocation/GC peak or
-long-cruise result; static original-image review found only a subtle difference.
+An earlier inclined-sheet comparison measured median added-vertex displacement
+of .707 to 1.658 units and paired warm construction of 202.46 to 221.72 ms;
+that timing is not a measurement of the subsequent block profile. Its six
+independent coarse-plane probes measured 1.75--4.28-unit displacement and
+agreement with the CPU triangle boundary. Construction work is a quality cost,
+not an FPS, allocation/GC peak or long-cruise improvement.
 
 The renderer allocates one fixed 512-by-769 RGBA32F texture (6,299,648 bytes)
 only for a slot currently holding terrain; other slots use a 16-byte empty
@@ -330,7 +335,11 @@ and adds decorative trunks, branches and foliage, capped at 4096 anchored
 trees. One master and three packed LOD buffers are owned lazily; low/middle/high
 tree meshes contain 196/2000/7472 triangles. Screen size selects their mixture;
 a 100-pixel tree uses the middle mesh and the highest mesh also has a
-240-world-unit distance limit. This is an explicit near-field art-cost increase,
+240-world-unit distance limit. Middle/high crowns group their existing 28/44
+limbs into seven/nine uneven-height groups with varied reach, hanging sprays
+and tapering tips. This changes geometry at the same triangle budget; low
+silhouettes, atlas masks, roots and LOD selection are unchanged.
+This is an explicit near-field art-cost increase,
 not a measured performance improvement. Anchors rebuild on body, terrain,
 recipe or 480-unit camera-tile changes; their 800--1100-unit fade finishes before
 disk-edge anchors change. A separate 48-unit near tile selects two or three

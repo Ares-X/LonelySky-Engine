@@ -97,12 +97,12 @@ test('rock-bearing physical facets are substantially smaller than the coarse V17
 });
 
 test('small fracture displacement changes the shared physical surface, not only its normal or triangle count',()=>{
-  // Captured from the current inclined-sheet main shape, before subdivision
-  // or micro displacement (micro-baseline-v24.json). Current vertices may
+  // Captured from the accepted V60 plateau main shape, before subdivision
+  // or micro displacement (micro-baseline-v60.json). Current vertices may
   // move, so the reference does not read their final microgeometry positions.
   const anchors=[
-    {patch:0,points:[[17639.06106594955,1542.441364506982,-3440.67986228914],[17610.750081533606,1553.8275765804033,-3400.089407327917],[17632.60105934031,1585.45381747286,-3394.5108152070816]]},
-    {patch:4,points:[[2063.4881274123327,-3692.562715046821,1071.7922720251574],[2018.6358652351569,-3673.447359809442,1128.3998272435765],[2049.691805740843,-3676.279965201611,1126.6084035297324]]},
+    {patch:0,points:[[17614.918334624683,1564.4712457117503,-3414.7779773610064],[17585.020181026943,1621.747705744845,-3394.0717845966865],[17676.919380839845,1646.0506156198103,-3406.7570287788726]]},
+    {patch:4,points:[[2074.0056258810614,-3698.0745439548064,1074.6405209752993],[2057.5836189260244,-3656.5700991137714,1080.9834546406557],[2103.3943669549585,-3653.9018802839,1123.7019282420936]]},
   ];
   const before=new Triangle(),triangle=new Triangle(),coarseNormal=new Vector3(),origin=new Vector3(),target=new Vector3(),hit=new Vector3(),closest=new Vector3(),ray=new Ray();
   let displaced=0;

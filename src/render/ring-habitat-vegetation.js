@@ -342,25 +342,44 @@ function createTreeGeometry(detail,instances,foliageAspect){
   // a large, exposed smooth cone is reserved for sub-64-pixel far silhouettes.
   limb(0,0,0,0,.985,0,.017,.0025,detail===2?6:detail===1?5:4);
   crownMass(detail===0?9:detail===1?7:6,10,detail===0?1.:detail===1?.42:.34);
+  // Keep the existing branch/spray counts, but arrange real limbs into uneven
+  // groups instead of a uniformly rising spiral. Each group has an asymmetric
+  // opening; shorter terminal sprays leave gaps between neighbouring groups.
   const branches=detail===2?44:28;
+  const groupSizes=detail===2?[6,5,6,5,5,5,4,4,4]:[5,5,4,4,4,3,3];
+  const groupHeights=detail===2?[.225,.305,.395,.475,.565,.650,.740,.825,.885]
+    :[.225,.335,.450,.565,.680,.790,.885];
+  let groupIndex=0,firstBranch=0;
   for(let branch=0;detail>0&&branch<branches;branch++){
-    const h=cellHash(branch,0,0x537bf1,13),angle=branch*2.399963+(h-.5)*.65;
-    const y=.20+branch/branches*.70+(cellHash(branch,0,0x537bf1,31)-.5)*.035;
-    const spread=.205*Math.pow(1.-y,.67)*(.75+.5*h);
-    const dx=Math.cos(angle),dz=Math.sin(angle),bend=.018+(1-y)*.035;
+    while(branch>=firstBranch+groupSizes[groupIndex]){firstBranch+=groupSizes[groupIndex];groupIndex++;}
+    const member=branch-firstBranch,members=groupSizes[groupIndex];
+    const h=cellHash(branch,groupIndex,0x537bf1,13);
+    const rotation=groupIndex*2.399963+(cellHash(groupIndex,0,0x537bf1,23)-.5)*1.3;
+    const angle=rotation+(member+.16*(h-.5))*TAU/(members+.36);
+    const y=groupHeights[groupIndex]+(cellHash(branch,groupIndex,0x537bf1,31)-.5)*.031;
+    const reach=.74+.48*h+.10*Math.sin(member*2.3+groupIndex);
+    const spread=.205*Math.pow(1.-y,.67)*reach;
+    const dx=Math.cos(angle),dz=Math.sin(angle);
+    const bend=(.024+(1-y)*.055)*(.70+.60*cellHash(branch,0,0x537bf1,43));
     const endX=dx*spread,endY=y-bend,endZ=dz*spread;
     limb(0,y,0,endX,endY,endZ,.0045*(1-y)+.0015,.001,detail===2?4:3);
     const clusters=detail===2?6:3;
     for(let cluster=0;cluster<clusters;cluster++){
       if(detail===1&&cluster===2&&branch%2)continue;
-      const fraction=detail===2?.24+cluster*.16:cluster===0?.38:cluster===1?.72:1.02;
-      const side=(cluster%2?1:-1)*spread*(detail===2?.14:.18);
+      const nominal=detail===2?.24+cluster*.16:cluster===0?.38:cluster===1?.72:1.02;
+      const fraction=nominal+(cellHash(branch,cluster,0x731f,101)-.5)*.085;
+      const side=(cluster%2?1:-1)*spread*(detail===2?.14:.18)
+        *(.65+.70*cellHash(branch,cluster,0x731f,107));
       const cx=endX*fraction-dz*side,cz=endZ*fraction+dx*side;
-      const cy=y-bend*fraction+(cellHash(branch,cluster,0x731f,113)-.5)*.026;
-      const length=spread*(detail===1?.43:.32),width=detail===1?.032+.020*(1-y):.032+.022*(1-y);
-      const fanAngle=(cluster%2?1:-1)*(.20+cellHash(branch,cluster,0x731f,137)*.27);
+      const cy=y-bend*fraction+(cellHash(branch,cluster,0x731f,113)-.5)*.022;
+      const terminal=.98-.20*Math.max(0,fraction-.5);
+      const scale=(.76+.44*cellHash(branch,cluster,0x731f,127))*terminal;
+      const length=spread*(detail===1?.43:.32)*scale;
+      const width=(detail===1?.032+.020*(1-y):.032+.022*(1-y))*scale;
+      const fanAngle=(cluster%2?1:-1)*(.25+cellHash(branch,cluster,0x731f,137)*.42);
       const fx=dx*Math.cos(fanAngle)-dz*Math.sin(fanAngle),fz=dx*Math.sin(fanAngle)+dz*Math.cos(fanAngle);
-      foliage(cx,cy,cz,fx,.12+(cluster%3)*.19,fz,length,width,width*.92,branch*11+cluster,detail===1?5:6);
+      const droop=-.13-.18*fraction+.24*cellHash(branch,cluster,0x731f,149);
+      foliage(cx,cy,cz,fx,droop,fz,length,width,width*.92,branch*11+cluster,detail===1?5:6);
     }
     if((branch%2===0&&detail===2)||(branch%4===0&&detail===1)){
       const tx=endX*.65-dz*spread*.28,tz=endZ*.65+dx*spread*.28,ty=y-bend*.5+.025;
@@ -378,7 +397,6 @@ function createTreeGeometry(detail,instances,foliageAspect){
   geometry.setAttribute('iShadowCoverage',new THREE.InstancedBufferAttribute(new Uint8Array(CAPACITY*3),3,true).setUsage(THREE.DynamicDrawUsage));
   geometry.instanceCount=0;return geometry;
 }
-
 /** Bounded, decorative near-field pines. The sole closed terrain mesh owns
  * ground and collision; trees have no collision body, mass or ecology solver.
  * GPU resources are lazy: one master list feeds three bounded packed LOD lists.

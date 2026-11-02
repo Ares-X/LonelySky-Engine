@@ -91,6 +91,15 @@ test('valid vegetation seed triangulates thin transition ears in its final physi
   }
 });
 
+for(const [seed,radius,phase,broken,patches] of [
+  ['block-review-2',700000,TAU-.03,false,32],
+  ['block-review-7',950000,-2.9,true,28],
+])test(`${seed} generates closed block terrain with nonfolded UVs at full capacity`,()=>{
+  const input=options({seed,radius,phase,broken}),habitat=createRingHabitat(input);
+  assert.equal(habitat.terrainGroups.length,patches,'valid sites are generated rather than omitted');
+  verifyGeometry(input,habitat);
+});
+
 test('climate recipes remain numeric and unknown themes use temperate',()=>{
   for(const [theme,climate] of [['silver-dust',0],['dark-rift',1],['old-gold',2],['tidal-islands',3],['blue-nursery',0],['unknown',0],['toString',0]])assert.equal(createRingHabitat(options({radius:1000,theme})).climate,climate);
 });
