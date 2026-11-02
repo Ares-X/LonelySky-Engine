@@ -77,6 +77,9 @@ function subdivideRockSurface(vertices,faces,vertexUV,surfaceKinds,center,grid,c
     for(const index of face){const normal=referenceNormals.get(index);for(let axis=0;axis<3;axis++)normal[axis]+=n[axis];}
   }
   for(const normal of referenceNormals.values()){const size=Math.hypot(...normal);for(let axis=0;axis<3;axis++)normal[axis]/=size;}
+  // Existing shape controls keep their globally feasible positions; only the
+  // subdivision points created below may recover additional detail amplitude.
+  const detailVertexStart=vertices.length;
   for(let level=0;level<2;level++){
     // This cache belongs only to this construction level. Both incident
     // triangles receive one shared point, including green transition splits.
@@ -140,26 +143,61 @@ function subdivideRockSurface(vertices,faces,vertexUV,surfaceKinds,center,grid,c
     const face=faces[record.index],a=referenceUV.get(face[0]),b=referenceUV.get(face[1]),c=referenceUV.get(face[2]);
     return (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
   });
+  function writeVertex(entry,scale){
+    const point=vertices[entry.index];
+    for(let axis=0;axis<3;axis++)point[axis]=entry.point[axis]+entry.delta[axis]*scale;
+    project(point,vertexUV[entry.index]);
+  }
+  function admissibleFace(at){
+    const face=faces[records[at].index],a=vertexUV[face[0]],b=vertexUV[face[1]],c=vertexUV[face[2]];
+    const area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    if(area<originalAreas[at]*.10)return false;
+    const p=vertices[face[0]],q=vertices[face[1]],r=vertices[face[2]],ux=q[0]-p[0],uy=q[1]-p[1],uz=q[2]-p[2],vx=r[0]-p[0],vy=r[1]-p[1],vz=r[2]-p[2];
+    return (uy*vz-uz*vy)*-(center[0]+(p[0]+q[0]+r[0])/3)+(ux*vy-uy*vx)*-(center[2]+(p[2]+q[2]+r[2])/3)>0;
+  }
   function install(scale){
-    for(const entry of entries){
-      const point=vertices[entry.index];for(let axis=0;axis<3;axis++)point[axis]=entry.point[axis]+entry.delta[axis]*scale;
-      project(point,vertexUV[entry.index]);
-    }
-    for(let at=0;at<records.length;at++){
-      const face=faces[records[at].index],a=vertexUV[face[0]],b=vertexUV[face[1]],c=vertexUV[face[2]];
-      const area=(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
-      if(area<originalAreas[at]*.10)return false;
-      const p=vertices[face[0]],q=vertices[face[1]],r=vertices[face[2]],ux=q[0]-p[0],uy=q[1]-p[1],uz=q[2]-p[2],vx=r[0]-p[0],vy=r[1]-p[1],vz=r[2]-p[2];
-      if((uy*vz-uz*vy)*-(center[0]+(p[0]+q[0]+r[0])/3)+(ux*vy-uy*vx)*-(center[2]+(p[2]+q[2]+r[2])/3)<=0)return false;
-    }
+    for(const entry of entries)writeVertex(entry,scale);
+    for(let at=0;at<records.length;at++)if(!admissibleFace(at))return false;
     return true;
   }
-  // One bounded geometric amplitude solve keeps thin projected triangles a
-  // radial graph. It changes neither topology nor the fixed outer boundary.
+  // The bounded global solve supplies a verified feasible starting state.
+  let initialScale=1;
   if(!install(1)){
     let low=0,high=1;
     for(let iteration=0;iteration<12;iteration++){const mid=(low+high)/2;if(install(mid))low=mid;else high=mid;}
     if(!install(low))throw new Error('Rock microgeometry cannot retain its radial graph');
+    initialScale=low;
+  }
+  // Index incident faces once for this construction. These work arrays remain
+  // local to this call; the immutable mesh retains only the final geometry.
+  entries.sort((a,b)=>a.index-b.index);
+  const offsets=new Uint32Array(vertices.length+1);
+  for(const record of records)for(const index of faces[record.index])offsets[index+1]++;
+  for(let index=1;index<offsets.length;index++)offsets[index]+=offsets[index-1];
+  const incidentFaces=new Uint16Array(records.length*3);
+  {
+    const cursor=offsets.slice(0,-1);
+    for(let at=0;at<records.length;at++)for(const index of faces[records[at].index])incidentFaces[cursor[index]++]=at;
+  }
+  const scales=new Float64Array(entries.length);scales.fill(initialScale);
+  function tryVertex(entry,scale){
+    writeVertex(entry,scale);
+    for(let at=offsets[entry.index];at<offsets[entry.index+1];at++)if(!admissibleFace(incidentFaces[at]))return false;
+    return true;
+  }
+  // Two ordered passes recover subdivision detail while preserving coarse
+  // crests, cuts and roofs. Every accepted point keeps all incident faces valid;
+  // rejected trials restore their verified lower endpoint before continuing.
+  for(let pass=0;pass<2;pass++)for(let order=0;order<entries.length;order++){
+    const at=pass===0?order:entries.length-1-order,entry=entries[at],delta=entry.delta;
+    if(entry.index<detailVertexStart||scales[at]===1||(delta[0]===0&&delta[1]===0&&delta[2]===0))continue;
+    if(tryVertex(entry,1)){scales[at]=1;continue;}
+    let low=scales[at],high=1;
+    for(let iteration=0;iteration<8;iteration++){
+      const mid=(low+high)/2;
+      if(tryVertex(entry,mid))low=mid;else high=mid;
+    }
+    writeVertex(entry,low);scales[at]=low;
   }
   for(const entry of entries){
     const point=vertices[entry.index],wx=center[0]+point[0],wz=center[2]+point[2];

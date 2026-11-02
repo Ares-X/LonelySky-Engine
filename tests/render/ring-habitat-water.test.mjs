@@ -15,6 +15,29 @@ const expression=RING_HABITAT_SURFACE_GLSL.match(/vec3 waterNormal=([^;]+);/)?.[
 assert.ok(expression,'water material publishes its optical normal');
 const waterNormal=Function('normalize','subtract',`return function(geometricNormal,shadingNormal,waterGradient){return ${expression.replace(/\b(geometricNormal|shadingNormal)\s*-\s*waterGradient\b/g,'subtract($1,waterGradient)')};}`)(normalize,subtract);
 
+test('marine coast coverage follows physical height instead of a separate continental mask',()=>{
+  const materialExpression=name=>{
+    const value=RING_HABITAT_SURFACE_GLSL.match(new RegExp(`float ${name}=([^;]+);`))?.[1];
+    assert.ok(value,`material expression ${name}`);return value;
+  };
+  const height=Function('groundRadius','radius','uBodyRadius','max',`return ${materialExpression('actualHeight')};`);
+  const coverage=Function('actualHeight','heightAA','smoothstep',`return ${materialExpression('hillLand')};`);
+  const land=Function('uHabitatClimate','hillLand','macroLand',`return ${materialExpression('land')};`);
+  const beach=Function('uHabitatClimate','hillLand','actualHeight','smoothstep',`return ${materialExpression('beach')};`);
+  const smoothstep=(a,b,x)=>{const t=Math.max(0,Math.min(1,(x-a)/(b-a)));return t*t*(3-2*t);};
+  const radius=1e6,ground=.9995;
+  for(const climate of [0,1,3])for(const macro of [0,.5,1]){
+    const sea=height(ground,ground,radius,Math.max),island=height(ground,ground-100/radius,radius,Math.max);
+    const seaCoverage=coverage(sea,1,smoothstep),islandCoverage=coverage(island,1,smoothstep);
+    assert.equal(land(climate,seaCoverage,macro),0,'a flat core cannot become a painted island');
+    assert.equal(beach(climate,seaCoverage,sea,smoothstep),0,'no shoreline exists without physical land');
+    assert.equal(land(climate,islandCoverage,macro),1,'actual raised terrain stays land in every marine theme');
+  }
+  assert.equal(land(2,0,0),1,'the old-gold desert remains a dry physical deck');
+  assert.equal(beach(2,.5,8,smoothstep),0,'the dry theme has no marine beach');
+  const tide=coverage(7,1,smoothstep);assert.ok(tide>0&&tide<1,'a resolved tidal margin blends continuously');
+});
+
 // V4 frozen forest-close image, pixel (316,572). This is a nearly level
 // submerged top triangle: the neighbouring mountain's averaged lighting normal
 // has a different slope. The saved noise gradient is deliberately unchanged.

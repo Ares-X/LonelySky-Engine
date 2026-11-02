@@ -300,11 +300,18 @@ toward the hollow interior, with its base buried in the core. The hollow center
 and structural gaps remain traversable; inner-floor mountains participate in
 the existing safe-position owner. These are static landscapes and real local
 outcrops, not erosion, tectonics or a terrain-landing simulation.
-Microrelief has a finite geometric amplitude constraint to retain a radial graph
-on thin faces; it does not promise 3--8-unit displacement everywhere. Independent
-fixed probes observed real changes above 0.5 units and below 8 units. A recorded
-cold construction took 346 ms, subsequent constructions 247--277 ms. This is
-increased construction cost, not an FPS or long-cruise result.
+Microrelief first finds one globally feasible amplitude, then recovers detail
+only at the vertices introduced by subdivision. Original coarse shape controls
+keep their feasible positions. One ascending and one descending pass each try
+full amplitude or eight bisections, checking all incident faces for at least
+10% of their reference chart area and positive radial orientation. A rejected
+trial restores the last verified position. This retains a radial graph on thin
+faces; it does not promise 3--8-unit displacement everywhere. Constructor-local
+workspaces use at most 23,686 bytes per site and are not retained by the mesh.
+In the fixed catalogue, median added-vertex displacement rose from .707 to
+1.658 units; three paired warm constructions rose from 202.46 to 221.72 ms.
+This is a bounded construction quality cost, not an FPS, allocation/GC peak or
+long-cruise result; static original-image review found only a subtle difference.
 
 The renderer allocates one fixed 512-by-769 RGBA32F texture (6,299,648 bytes)
 only for a slot currently holding terrain; other slots use a 16-byte empty
@@ -371,6 +378,9 @@ the existing biome around its unit mean rather than changing the biome during
 the distance fade. This does not add geometry or collision. Without that optional
 set the public engine retains its procedural materials. The app owns image-map
 loading and disposal; body slots own only their uniforms and numeric textures.
+Marine land and beach coverage follow the retained physical terrain's height
+above the core sea surface. Regional moisture still changes vegetation, but
+cannot paint flat islands onto that surface. The old-gold theme remains dry.
 The 64 support spheres share a second row of the lattice metadata texture,
 adding 1024 bytes while releasing 64 uniform vectors.
 
@@ -405,7 +415,21 @@ bodies or reflected rays, they retain their own body intersection. Air and
 clouds stop at foreground ships and terrain, without a
 far-end depth carrier or arbitrary whole-column bias.
 
-The view uses eight air points and 96 stratified cloud points, with six solar
+The gas-giant atmosphere retains eight midpoint density samples. Its directional
+planet shadow is the intersection of the solar-axis cylinder and anti-sun
+halfspace. Each cell integrates the lit portion with Beer transmission at that
+cell's constant midpoint density, rather than switching the whole cell's light
+on or off. This removes the former concentric shadow steps without more density
+queries; varying density within a cell and multiple scattering remain unsolved.
+
+Stellar close detail is a stationary cellular radiance field, with a wavelength
+of `0.00145 * radius` and 27 bounded candidates per resolved query. Final radiance
+contrast, including the dark lanes, filters toward its measured mean before
+those lanes become subpixel. A quadratic limb-darkening profile and optional
+host-map luminance modulate that emission. These are optical art approximations;
+there is no convection, magnetic-field or stellar-atmosphere simulation.
+
+The habitat view uses eight air points and 96 stratified cloud points, with six solar
 samples per cloud-light query. Monte Carlo view points have no additional
 along-path density smoothing; fixed paired Gauss reflection and solar queries
 retain segment filtering. The shared view/reflection direct-light source uses

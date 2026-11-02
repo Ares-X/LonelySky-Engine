@@ -4,6 +4,33 @@
  * Cloud and photospheric structure are visual approximations, not fluid physics.
  */
 export const COSMIC_SPHERE_SURFACE_GLSL = /* glsl */`
+// Bounded fixed-body photospheric radiance. No convection simulation.
+float photosphericCellRadiance(vec3 p,float q,out float interiorWeight){
+  const float meanRadiance=.659;
+  interiorWeight=0.;
+  if(q>=.075)return meanRadiance;
+  vec3 address=floor(p),local=fract(p);
+  float first=10.,second=10.,brightness=.5;
+  // Each center stays within +/- .12 of its cell midpoint. The second nearest
+  // included center is at most 1.133 away; excluded centers are >=1.38 away.
+  for(int z=-1;z<=1;z++)for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){
+    vec3 offset=vec3(float(x),float(y),float(z)),key=address+offset;
+    vec3 random=vec3(bodyHash(key),bodyHash(key+31.7),bodyHash(key+79.3));
+    vec3 delta=offset+.5+(random-.5)*.24-local;
+    float squared=dot(delta,delta);
+    if(squared<first){second=first;first=squared;brightness=random.z;}
+    else second=min(second,squared);
+  }
+  float edge=sqrt(second)-sqrt(first);
+  float center=exp(-first*2.8);
+  float lanes=1.-exp(-edge*edge/.09);
+  // Random brightness belongs to a particular center, so it must vanish on
+  // every F1 tie. lanes is O(edge^2), retaining value and first-order continuity.
+  float raw=.12+center*.58+lanes*.44+center*lanes*(brightness-.5)*.20;
+  float resolved=1.-smoothstep(.035,.075,q);
+  interiorWeight=(center*.75+lanes*.25)*resolved;
+  return meanRadiance+(raw-.595551)*resolved;
+}
 vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
   float facing=clamp(dot(normal,-ray),0.,1.),ndl=dot(normal,uLight),pixel=distance*uPixelAngle;
   float footprint=max(pixel,max(length(dFdx(point)),length(dFdy(point))))*uBodyRadius;
@@ -20,11 +47,39 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
     return albedo*(.018+max(dot(materialNormal,uLight),0.)*1.05);
   }
   if(uBodyKind==4){
-    float granule=filteredBodyNoise(normal*340.+seed,pixel*340.);
-    float fine=filteredBodyNoise(normal*920.+seed,pixel*920.);
-    float micro=ringWorldField(world+seed*31.,80.,footprint,false).x-.5;
-    float flecks=ringWorldField(world+seed,8.,footprint,false).x-.5;
-    float activeRegion=smoothstep(.74,.88,filteredBodyNoise(normal*13.+seed,pixel*13.));
+    float radiance=.659;
+    // Solar-relative artistic cell size, constant for this body, never the view.
+    float cellSize=uBodyRadius*.00145,bandScale=cellSize/3200.;
+    // Base footprint is retained in the final footprint. Beyond this threshold
+    // detail is exactly at its mean, so the entire fine-domain work can stop.
+    // Analytic chain derivatives below also avoid derivatives in divergent flow.
+    vec3 screenX=dFdx(world),screenY=dFdy(world);
+    if(footprint<cellSize*.075){
+      vec3 fixedWorld=world+seed*(170.*bandScale);
+      vec4 a=ringNoiseGradient(fixedWorld/(1900.*bandScale));
+      vec4 b=ringNoiseGradient(fixedWorld/(2300.*bandScale)+31.7);
+      vec4 c=ringNoiseGradient(fixedWorld/(1700.*bandScale)+79.3);
+      vec3 domain=fixedWorld+(vec3(a.x,b.x,c.x)-.5)*(1350.*bandScale);
+      vec3 dx=screenX+vec3(dot(a.yzw,screenX)/(1900.*bandScale),dot(b.yzw,screenX)/(2300.*bandScale),dot(c.yzw,screenX)/(1700.*bandScale))*(1350.*bandScale);
+      vec3 dy=screenY+vec3(dot(a.yzw,screenY)/(1900.*bandScale),dot(b.yzw,screenY)/(2300.*bandScale),dot(c.yzw,screenY)/(1700.*bandScale))*(1350.*bandScale);
+      vec4 d=ringNoiseGradient(domain/(500.*bandScale));
+      vec4 e=ringNoiseGradient(domain/(610.*bandScale)+31.7);
+      vec4 f=ringNoiseGradient(domain/(430.*bandScale)+79.3);
+      domain+=(vec3(d.x,e.x,f.x)-.5)*(280.*bandScale);
+      vec3 finalDx=dx+vec3(dot(d.yzw,dx)/(500.*bandScale),dot(e.yzw,dx)/(610.*bandScale),dot(f.yzw,dx)/(430.*bandScale))*(280.*bandScale);
+      vec3 finalDy=dy+vec3(dot(d.yzw,dy)/(500.*bandScale),dot(e.yzw,dy)/(610.*bandScale),dot(f.yzw,dy)/(430.*bandScale))*(280.*bandScale);
+      float domainFootprint=max(footprint,max(length(finalDx),length(finalDy)));
+      float interiorWeight;
+      radiance=photosphericCellRadiance(domain/cellSize,domainFootprint/cellSize,interiorWeight);
+      // Fixed internal fragments split the otherwise smooth bright cores.
+      // The fine band's value is filtered AFTER the nonlinear contrast shape.
+      float internalRaw=bodyNoise((domain+seed*13.)/(420.*bandScale));
+      float internal=(smoothstep(.24,.76,internalRaw)-.5)*(1.-smoothstep(.3,1.1,domainFootprint/(420.*bandScale)));
+      float flecks=filteredBodyNoise((domain+seed)/(80.*bandScale),domainFootprint/(80.*bandScale))-.5;
+      radiance+=interiorWeight*(internal*.55+flecks*.18);
+    }
+    float activeRegion=smoothstep(.74,.88,filteredBodyNoise(normal*13.+seed,footprint/uBodyRadius*13.));
+    radiance-=activeRegion*.12;
     float textureDetail=1.;
     if(uHasStellar){
       // Chromospheric source supplies restrained luminance only. Its false
@@ -34,7 +89,11 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
     }
     float hot=step(uTint.r,uTint.b);
     vec3 white=mix(vec3(1.03,.86,.64),vec3(.72,.86,1.06),hot);
-    return white*(.88+granule*.16+fine*.045+micro*.045+flecks*.012-activeRegion*.19)*textureDetail*(.27+.73*pow(facing,.43));
+    float oblique=1.-facing;
+    // Quadratic optical limb-darkening approximation, I(1)=1 and I(0)=.25.
+    // No external illumination term: the photospheric layer emits radiance.
+    float limb=1.-.55*oblique-.20*oblique*oblique;
+    return white*radiance*1.35*textureDetail*limb;
   }
   if(uBodyKind==2){
     float shear=filteredBodyNoise(normal*vec3(8.,16.,8.)+seed,pixel*16.);

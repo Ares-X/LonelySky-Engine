@@ -214,7 +214,8 @@ viewportHeight, pixelRatio})` and `userData.dispose()`. Each input supplies
 `id`, `kind` (`ring`, `gas-giant`, `dark-world`, `stellar-giant`, or `moon`),
 `radius`, world-to-local orthonormal `frame`, camera-relative **physical** `center`,
 local light direction, linear tint, phase and `shape`. Shapes use the exact
-world-unit sphere or six-section annular compound from the physics catalogue.
+world-unit sphere or annular compound from the physics catalogue, including its
+retained habitat terrain meshes.
 Visibility zero hides the slot; one writes opaque surface depth; fractional
 visibility uses a depth-tested transparent far LOD. Slots and the quad are reused.
 Translucent gas rings and stellar prominences have separate depth-tested passes.
@@ -223,11 +224,19 @@ moving moon surfaces. Rotating a moon's local frame towards its parent can keep
 its material phase tidally locked without changing the sphere's collision.
 
 Surface detail is fixed in body space and filtered by projected footprint.
-Ring plate dimensions and continental detail do not change the analytic slab
-geometry: its current inner terrain remains a flat radial deck. Material normals
-are not real mountains. The stellar surface models a restrained photosphere,
-not false-color chromospheric imagery. Texture inputs are optional host assets;
-the engine does not package a game's art or reference photographs.
+Ring mountains use the same retained triangles/BVH for rendering and collision;
+additional material normals do not displace that surface. Marine shorelines
+follow physical terrain height; the old-gold theme keeps its dry deck. The gas atmosphere
+keeps eight density samples and integrates each cell's lit portion across the
+planet shadow, avoiding discrete shadow bands. This remains an approximate
+single-scattering column.
+
+Stellar photospheric cells use a body-fixed wavelength of `0.00145 * radius`.
+Their dark lanes and internal structure disappear into their mean when the
+projected footprint cannot resolve them. This borrows the Sun's relative
+granule scale as an artistic choice, not a model of convection or blue-star
+atmospheres. Optional `stellarTexture` luminance still modulates the surface;
+reference photographs and game assets remain the host's property and lifecycle.
 
 At million-unit radii, float32 intersection error is measurable even with
 reversed Float32 depth. In the tested 1M-radius scene, a camera at 0.55 units

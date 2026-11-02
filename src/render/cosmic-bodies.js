@@ -113,6 +113,50 @@ void main(){
     habitatColumnMaximum*uBodyRadius,habitatColumnValid?1.:0.);
 }`;
 const atmosphereFragment = commonFragment + atmosphereInputs + /* glsl */`
+// Directional planet shadow = interior of the radius-R cylinder around the
+// sun axis, intersected with dot(point,sun)<0. All positions/distances remain
+// in this body's radius-normalized frame; uLight is already unit length.
+vec2 gasAtmosphereShadowInterval(vec3 origin,vec3 ray,float radius,float lo,float hi){
+  float shadowLo=lo,shadowHi=hi;
+  float sunOrigin=dot(origin,uLight),sunDirection=dot(ray,uLight);
+  // A ray parallel to the dividing plane is either entirely on the day side
+  // or entirely in its anti-sun halfspace. No artificial epsilon/cap is used.
+  if(sunDirection==0.){
+    if(sunOrigin>=0.)return vec2(lo,lo);
+  }else{
+    float plane=-sunOrigin/sunDirection;
+    if(sunDirection>0.)shadowHi=min(shadowHi,plane);
+    else shadowLo=max(shadowLo,plane);
+  }
+  if(shadowHi<=shadowLo)return vec2(lo,lo);
+  vec3 rayCross=cross(ray,uLight),originCross=cross(origin,uLight);
+  float quadratic=dot(rayCross,rayCross),constantTerm=dot(originCross,originCross)-radius*radius;
+  // Exactly axial rays have no quadratic crossing. Cylinder tangencies have
+  // zero shadow-interior length, including an axial ray on its boundary.
+  if(quadratic==0.)return constantTerm<0.?vec2(shadowLo,shadowHi):vec2(lo,lo);
+  float linearTerm=dot(originCross,rayCross);
+  vec3 crossOffset=cross(originCross,rayCross);
+  float discriminant=quadratic*radius*radius-dot(crossOffset,crossOffset);
+  if(discriminant<=0.)return vec2(lo,lo);
+  // Product-of-roots form avoids subtracting almost equal near-entry roots.
+  float root=sqrt(discriminant),q=-linearTerm-(linearTerm>=0.?root:-root);
+  float first=q/quadratic,second=constantTerm/q;
+  shadowLo=max(shadowLo,min(first,second));shadowHi=min(shadowHi,max(first,second));
+  return shadowHi>shadowLo?vec2(shadowLo,shadowHi):vec2(lo,lo);
+}
+float gasAtmosphereLitAbsorbed(float lo,float hi,float opticalDepth,float absorbed,vec2 shadow){
+  float shadowLo=max(lo,shadow.x),shadowHi=min(hi,shadow.y);
+  if(shadowHi<=shadowLo)return absorbed;
+  if(shadowLo<=lo&&shadowHi>=hi)return 0.;
+  float start=(shadowLo-lo)/(hi-lo),span=(shadowHi-shadowLo)/(hi-lo);
+  // Exact Beer-weighted absorption in the lit portion of this cell while its
+  // existing midpoint density stays constant. Length fraction alone would
+  // bias front-lit and rear-lit columns differently at finite optical depth.
+  float shadowAbsorbed=exp(-opticalDepth*start)*(1.-exp(-opticalDepth*span));
+  // The analytic difference lies in [0,absorbed]; bound only float roundoff
+  // at a shadow endpoint, not the physical interval or an invalid parameter.
+  return clamp(absorbed-shadowAbsorbed,0.,absorbed);
+}
 void main(){
   vec3 direction=normalize(worldRay),ray=uBodyFrame*direction,origin=-uBodyFrame*uBodyCenter;
   float minimum=uCameraNear/uBodyRadius/max(-(uViewRotation*direction).z,1.e-8);
@@ -126,6 +170,8 @@ void main(){
     #include <colorspace_fragment>
     return;
   }
+  // updateEntry enables this layer only for gas giants or rings. The ring
+  // integral returned above; the remaining path is the finite gas shell.
   float height=.006*uSphereRadius,outer=uSphereRadius+height;
   float along=dot(origin,ray),perpendicular=dot(cross(origin,ray),cross(origin,ray));
   float disc=outer*outer-perpendicular;if(disc<=0.)discard;
@@ -136,14 +182,15 @@ void main(){
   if(hi<=lo)discard;
   float stepSize=(hi-lo)/8.,transmittance=1.;vec3 radiance=vec3(0.);
   float phase=.75*(1.+pow(dot(ray,uLight),2.));
+  vec2 gasShadow=gasAtmosphereShadowInterval(origin,ray,uSphereRadius,lo,hi);
   for(int i=0;i<8;i++){
     vec3 p=origin+ray*(lo+(float(i)+.5)*stepSize);
     float r=length(p),density=exp(-max(0.,r-uSphereRadius)/(height*.2));
     float extinction=density*stepSize/height*.3,absorbed=1.-exp(-extinction);
-    float zenith=dot(p/r,uLight),sunPerpendicular=dot(cross(p,uLight),cross(p,uLight));
-    float lit=zenith>0.||sunPerpendicular>uSphereRadius*uSphereRadius?1.:0.;
+    float cellLo=lo+float(i)*stepSize,cellHi=lo+float(i+1)*stepSize;
+    float litAbsorbed=gasAtmosphereLitAbsorbed(cellLo,cellHi,extinction,absorbed,gasShadow);
     vec3 scatter=mix(uTint*vec3(.57,.67,.86),vec3(.21,.36,.62),.35);
-    radiance+=scatter*(.01+lit*phase)*absorbed*transmittance;
+    radiance+=scatter*(.01*absorbed+phase*litAbsorbed)*transmittance;
     transmittance*=1.-absorbed;
   }
   float alpha=(1.-transmittance)*uVisibility;if(alpha<=.001)discard;

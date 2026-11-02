@@ -49,31 +49,17 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   float actualHeight=max(0.,(groundRadius-radius)*uBodyRadius);
   float footprint=max(distance*uPixelAngle,max(length(dFdx(point)),length(dFdy(point))))*uBodyRadius;
   vec3 seed=uPhase*vec3(19013.,7301.,11027.);
-  // Circular embedding is continuous across +/-pi. These are the existing
-  // continent, region and coast scales and phase, rather than a new world draw.
+  // Circular embedding keeps the existing regional moisture continuous at
+  // +/-pi. Land coverage comes from the retained physical terrain below.
   vec3 geography=vec3(radial.x,point.y,radial.z)*uBodyRadius+seed;
   vec3 surface=point*uBodyRadius+seed;
-  vec4 continent=ringWorldField(geography,68000.,footprint,false);
   vec4 region=ringWorldField(geography+vec3(17000.,31000.,11000.),23000.,footprint,false);
   vec4 coastDetail=ringWorldField(geography+vec3(4700.,1300.,3100.),7100.,footprint,false);
-  vec4 coast=continent*.61+region*.27+coastDetail*.12;
-  vec4 coastCrag=ringRockRidge(geography+vec3(1300.,3700.,2300.),850.,footprint);
-  vec4 coastLedge=ringRockRidge(geography+vec3(700.,1700.,3100.),170.,footprint);
-  // Resolved inlets at 850/170 units interrupt the smooth continental level
-  // sets. Values and slopes use identical weights so shore AA follows the
-  // actual material boundary instead of outlining a coarser map underneath.
-  coast+=vec4((coastCrag.x-.55)*.018+(coastLedge.x-.55)*.008,
-    coastCrag.yzw*.018+coastLedge.yzw*.008);
-  float seaLevel=.47;
-  vec3 coastGradient=habitatGroundGradient(coast.yzw,tangent,radius);
-  float coastSlope=length(coastGradient),coastAA=max(.00003,coastSlope*footprint);
-  float macroLand=smoothstep(seaLevel-coastAA,seaLevel+coastAA,coast.x);
-  macroLand=mix(macroLand,.62,smoothstep(.5,1.4,footprint/23000.));
-  // Real protruding solids become islands even where the core's map is ocean.
-  // A smooth few-unit tidal margin prevents a painted sea on mountain walls.
+  // Marine land and its tidal margin follow actual shared mesh height. The
+  // old-gold desert remains dry; no separate flat continental mask is painted.
   float heightAA=max(1.,fwidth(actualHeight));
   float hillLand=smoothstep(2.-heightAA,12.+heightAA,actualHeight);
-  float land=1.-(1.-macroLand)*(1.-hillLand);
+  float land=uHabitatClimate==2?1.:hillLand;
   // Ecology averages the neighbouring mesh slopes, while the exact face
   // normal remains authoritative for ray hits, shadow offsets and collisions.
   float upright=clamp(dot(shadingNormal,up),0.,1.);
@@ -201,22 +187,18 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   vec3 jointReliefGradient=(jointProfileGradient*jointBreak+jointProfile*breakGradient)*jointFade;
   rock*=1.-joint*.12;
   groundColor=mix(groundColor,rock,exposedRock);
-  float coastBand=max(.00012,coastSlope*(35.+woodland.x*60.+forestMass.x*25.));
-  float beach=(1.-smoothstep(coastAA,coastAA+coastBand,abs(coast.x-seaLevel)))*(1.-hillLand);
-  beach=max(beach,hillLand*(1.-macroLand)*(1.-smoothstep(8.,28.,actualHeight)));
+  float beach=uHabitatClimate==2?0.:hillLand*(1.-smoothstep(12.,40.,actualHeight));
   beach*=1.-smoothstep(.3,.85,steepness);
-  // Broken tidal sediment, rather than a continuous bright outline around
-  // every landmass. This is material coverage, not a simulated sea floor.
-  beach*=smoothstep(.24,.70,woodland.x*.65+rockBroad.x*.35);
   groundColor=mix(groundColor,sand,beach*.32);
   vec3 settledSnow=snowColor*(.93+(rockBroad.x-.5)*.10+(stone.x-.5)*.025);
   groundColor=mix(groundColor,settledSnow,snow);
   // At most a few units of canopy/stone relief; all mountain-scale form and
   // cliff lighting comes from geometricNormal. Filter values AND derivatives.
+  vec4 rockLedge=ringRockRidge(geography+vec3(700.,1700.,3100.),170.,footprint);
   vec3 materialGradient=stone.yzw*.48+grit.yzw*.026;
   materialGradient+=canopy.yzw*(forest*1.5*(1.-exposedRock)*(1.-snow));
   materialGradient+=(woodland.yzw*5.+rockMedium.yzw*1.8)*(1.-exposedRock)*(1.-snow);
-  materialGradient+=habitatGroundGradient(coastLedge.yzw,tangent,radius)*.7*exposedRock;
+  materialGradient+=habitatGroundGradient(rockLedge.yzw,tangent,radius)*.7*exposedRock;
   // Continuous sub-unit relief: broad mineral wear, individual grains,
   // stratification and recessed joints. This is material normal relief only.
   vec3 rockRelief=rockBroad.yzw*3.+rockMedium.yzw*2.+rockFine.yzw*2.5
@@ -282,9 +264,8 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   // Exactly covered land has no water contribution. Do not trace a hidden
   // reflected atmospheric column for every forest, cliff and dry slope.
   if(land==1.)return landColor;
-  // A narrow optical shore tint. Coast-field values do not constitute depth;
-  // there is no bathymetry input or submerged terrain claim in this model.
-  float shallow=smoothstep(seaLevel-max(.0008,coastSlope*160.),seaLevel,coast.x);
+  // A narrow height-based optical shore tint, without a bathymetry model.
+  float shallow=hillLand;
   vec3 water=mix(deepWater,shoalWater,shallow);
   float waterLight=groundLight;
   float nv=max(dot(waterNormal,-ray),.0001),fresnel=.02+.98*pow(1.-nv,5.);
