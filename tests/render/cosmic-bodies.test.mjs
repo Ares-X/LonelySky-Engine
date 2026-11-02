@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { createCosmicBodies } from '../../src/render/cosmic-bodies.js';
+import {cosmicBodyUniforms,setCosmicBody} from '../../src/render/distant-landmark.js';
 import {cosmicRingParts} from '../../src/cosmic-bodies.js';
 import {createRingSurfaceLattice} from '../../src/ring-surface-lattice.js';
 import {NebulaRenderPass} from '../../src/render/nebula-render-pass.js';
@@ -282,6 +283,47 @@ test('optional habitat material bundle reaches every actual slot while maps rema
     for(const texture of Object.values(maps))texture.dispose();
   }
   for(const key of Object.keys(maps))assert.equal(disposal[key],1,'the embedding owner can still release each borrowed map exactly once');
+});
+
+test('habitat scan phases preserve a stationary body point across signed tile crossings and reuse their uniform records',()=>{
+  const map=new THREE.Texture(),tileSizes=[4,6],seed=new THREE.Vector3(19013,7301,11027);
+  const materials={rockColor:map,rockNormal:map,groundColor:map,groundNormal:map,
+    rockTileSize:tileSizes[0],groundTileSize:tileSizes[1],rockColorMean:[1,1,1],groundColorMean:[1,1,1]};
+  const uniforms=cosmicBodyUniforms({habitatMaterials:materials}),withoutMaps=cosmicBodyUniforms();
+  const names=['uHabitatRockPhase','uHabitatGroundPhase'],records=names.map(name=>uniforms[name]),vectors=records.map(record=>record.value);
+  const bodyFrame=new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(.73,-1.2,2.1)));
+  const toWorld=bodyFrame.clone().transpose(),phase=.3;
+  // Both tiles divide these positive/negative boundaries. A nearby stationary
+  // world point must retain its image phase while the camera crosses them.
+  const boundary=new THREE.Vector3(999996,-799992,399996);
+  const worldPoint=boundary.clone().add(new THREE.Vector3(12.375,18.75,21.625)).addScaledVector(seed,-phase).applyMatrix3(toWorld);
+  const fixedBodyPoint=worldPoint.clone().applyMatrix3(bodyFrame).addScaledVector(seed,phase);
+  const body={kind:'moon',radius:1000000,phase,frame:bodyFrame.toArray(),light:[1,0,0],tint:[1,1,1],shape:{type:'sphere',radius:1000000}};
+  const wrapError=(a,b)=>Math.abs(a-b-Math.round(a-b));
+  try{
+    for(const delta of [-.125,.125]){
+      const camera=boundary.clone().add(new THREE.Vector3(delta,-delta,delta)).addScaledVector(seed,-phase).applyMatrix3(toWorld);
+      body.center=camera.clone().negate().toArray();
+      setCosmicBody(uniforms,body);setCosmicBody(withoutMaps,body);
+      const cameraSeed=camera.clone().applyMatrix3(bodyFrame).addScaledVector(seed,phase);
+      const offset=worldPoint.clone().sub(camera).applyMatrix3(bodyFrame);
+      for(let tileIndex=0;tileIndex<tileSizes.length;tileIndex++){
+        const name=names[tileIndex],tile=tileSizes[tileIndex],value=uniforms[name].value;
+        assert.equal(uniforms[name],records[tileIndex]);assert.equal(value,vectors[tileIndex]);
+        for(let axis=0;axis<3;axis++){
+          const p=value.getComponent(axis),expectedOrigin=cameraSeed.getComponent(axis)/tile;
+          assert.ok(p>=0&&p<1,'phase is reduced before float32 upload');
+          assert.ok(wrapError(Math.fround(p),expectedOrigin)<1e-7,'uploaded phase matches the independent double body-frame position');
+          const sampled=Math.fround(Math.fround(offset.getComponent(axis)/tile)+Math.fround(p));
+          assert.ok(wrapError(sampled,fixedBodyPoint.getComponent(axis)/tile)<1/1024,'the fixed world point retains its image phase within one 1K texel');
+        }
+        assert.deepEqual(withoutMaps[name].value.toArray(),[0,0,0],'the optional procedural path does not compute map phases');
+      }
+    }
+  }finally{
+    for(const u of [uniforms,withoutMaps]){u.uHabitatTerrain.value.dispose();u.uRingLattices.value.dispose();}
+    map.dispose();
+  }
 });
 
 test('omitted, null and undefined habitat bundles retain the disabled procedural program state',()=>{

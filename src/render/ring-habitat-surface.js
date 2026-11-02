@@ -28,9 +28,9 @@ vec3 habitatTriplanarNormal(vec3 n,vec3 w,vec3 side,vec3 nx,vec3 ny,vec3 nz){
   float along=dot(perturb,n),z=dot(w,vec3(nx.z,ny.z,nz.z));
   return normalize(vec3(perturb.x+n.x*(z-along),perturb.y+n.y*(z-along),perturb.z+n.z*(z-along)));
 }
-void habitatScan(sampler2D colors,sampler2D normals,vec3 world,vec3 n,vec3 worldDx,vec3 worldDy,float tile,float footprint,out vec3 color,out vec3 normal){
+void habitatScan(sampler2D colors,sampler2D normals,vec3 offset,vec3 n,vec3 worldDx,vec3 worldDy,float tile,vec3 phase,float footprint,out vec3 color,out vec3 normal){
   vec3 side=step(vec3(0.),n)*2.-1.,w=pow(abs(n),vec3(4.));w/=w.x+w.y+w.z;
-  vec3 p=world/tile,dx=worldDx/tile,dy=worldDy/tile;
+  vec3 p=offset/tile+phase,dx=worldDx/tile,dy=worldDy/tile;
   // Preserve measured anisotropy, with the ray/pixel footprint as a minimum
   // world-space filter. UV phase depends only on body-fixed position.
   float filterWidth=max(length(dx),length(dy));
@@ -211,21 +211,22 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   vec3 landNormal=normalize(shadingNormal-materialGradient);
   // Optional borrowed game scans only replace resolved material detail. The
   // public engine retains its complete procedural surface when none is bound.
-  vec3 scanDx=dFdx(surface),scanDy=dFdy(surface);
+  vec3 scanOffset=ray*(distance*uBodyRadius);
+  vec3 scanDx=dFdx(scanOffset),scanDy=dFdy(scanOffset);
   if(uHasHabitatMaterials&&land>0.){
     float rockDetail=(1.-smoothstep(.08,.4,footprint/uHabitatMaterialTileSize.x))*exposedRock*(1.-snow);
     float groundDetail=(1.-smoothstep(.08,.4,footprint/uHabitatMaterialTileSize.y))
       *(1.-exposedRock)*max(forest,exposedSoil*.4)*(1.-snow)*(1.-beach);
     vec3 scanColor,scanNormal;
     if(rockDetail>0.){
-      habitatScan(uHabitatRockColor,uHabitatRockNormal,surface,landNormal,scanDx,scanDy,uHabitatMaterialTileSize.x,footprint,scanColor,scanNormal);
+      habitatScan(uHabitatRockColor,uHabitatRockNormal,scanOffset,landNormal,scanDx,scanDy,uHabitatMaterialTileSize.x,uHabitatRockPhase,footprint,scanColor,scanNormal);
       // Zero-mean scan variation retains the biome's far-field reflectance;
       // approaching a surface must not turn a green slope into orange sand.
       groundColor*=mix(vec3(1.),scanColor/uHabitatRockColorMean,rockDetail*.65);
       landNormal=normalize(mix(landNormal,scanNormal,rockDetail));
     }
     if(groundDetail>0.){
-      habitatScan(uHabitatGroundColor,uHabitatGroundNormal,surface,landNormal,scanDx,scanDy,uHabitatMaterialTileSize.y,footprint,scanColor,scanNormal);
+      habitatScan(uHabitatGroundColor,uHabitatGroundNormal,scanOffset,landNormal,scanDx,scanDy,uHabitatMaterialTileSize.y,uHabitatGroundPhase,footprint,scanColor,scanNormal);
       groundColor*=mix(vec3(1.),scanColor/uHabitatGroundColorMean,groundDetail*.65);
       landNormal=normalize(mix(landNormal,scanNormal,groundDetail));
     }

@@ -1,4 +1,4 @@
-import {HABITAT_CLOUD_NOISE_PERIOD,HABITAT_CLOUD_NOISE_SIZE,HABITAT_CONDENSATION_CLUSTER_PROFILE_WEIGHTS,HABITAT_CONDENSATION_CLIMATE_MEANS} from './ring-habitat-cloud-noise.js';
+import {HABITAT_CLOUD_NOISE_PERIOD,HABITAT_CLOUD_NOISE_SIZE,HABITAT_HEIGHT_CHANNEL_MEANS,HABITAT_HEIGHT_WEATHER} from './ring-habitat-cloud-noise.js';
 import {RING_HABITAT_WEATHER_FIELD_GLSL} from './ring-habitat-weather-field.js';
 
 /** Finite inner-ring air and a shared, bounded cloud volume. Coordinates and ray
@@ -71,66 +71,39 @@ float habitatAirEdge(vec3 point,vec4 shell,vec2 gap,float height){
 float habitatWeatherCoverage(float center,float before,float after,float rayFootprint){
   return mix(center,(before+after)*.5,smoothstep(.3,1.1,rayFootprint/6500.));
 }
-// Four pre-condensed knots: C=0 is exactly zero, with piecewise-linear
-// interpolation through C=.25/.5/.75/1. No runtime threshold follows the mip.
-vec4 habitatCondensationWeights(float c){
-  float r0=clamp(c*4.,0.,1.);
-  float r1=clamp(c*4.-1.,0.,1.);
-  float r2=clamp(c*4.-2.,0.,1.);
-  float r3=clamp(c*4.-3.,0.,1.);
-  return vec4(r0-r1,r1-r2,r2-r3,r3);
-}
-const vec4 HABITAT_CONDENSATION_PROFILE_MEAN=vec4(${HABITAT_CONDENSATION_CLUSTER_PROFILE_WEIGHTS.join(',')});
-const float HABITAT_CONDENSATION_WEATHER_MEAN[4]=float[4](${HABITAT_CONDENSATION_CLIMATE_MEANS.join(',')});
-// The layer is a broad weather/condensation boundary, not the shape of each
-// puff. 3D billows now have ~4.6km of vertical room, rather than being sliced
-// by the old ~0.8km cluster-dependent profile into flat pancakes.
+const vec4 HABITAT_HEIGHT_CHANNEL_MEANS=vec4(${HABITAT_HEIGHT_CHANNEL_MEANS.join(',')});
+const vec2 HABITAT_HEIGHT_WEATHER[4]=vec2[4](${HABITAT_HEIGHT_WEATHER.map(v=>'vec2('+v.join(',')+')').join(',')});
+
 float habitatCloudBase(float weather){return .61+(weather-.5)*.08;}
-float habitatCloudTop(float base){return base+1.10;}
-float habitatSmoothIntegral(float x,float lo,float hi){
-  float t=clamp((x-lo)/(hi-lo),0.,1.);
-  return (hi-lo)*t*t*t*(1.-t*.5)+max(x-hi,0.);
+float habitatHeightRampPrimitive(float c,float j){
+  float a=max(4.*c-j,0.),b=max(4.*c-j-1.,0.);
+  return (a*a-b*b)*.125;
 }
-float habitatCloudOverlapIntegral(float x,float base,float top){
-  float overlap=base+.045-(top-.08);
-  if(overlap<=0.)return 0.;
-  // Usually the ramps are disjoint and U*(1-D)=U-D. Low cluster values
-  // admitted by AA can overlap them; integrate D*(1-U) there as well so
-  // filtering does not silently change the existing cloud's mass or bounds.
-  float s=clamp((x-(top-.08))/overlap,0.,1.);
-  float a=overlap/.08,b=overlap/.045;
-  float s2=s*s,s3=s2*s,s4=s3*s,s5=s4*s,s6=s5*s,s7=s6*s;
-  float i22=s3/3.-s4*.5+s5/5.;
-  float i23=s3/3.-s4*.75+s5*.6-s6/6.;
-  float i32=s4*.25-s5*.4+s6/6.;
-  float i33=s4*.25-s5*.6+s6*.5-s7/7.;
-  return overlap*(9.*a*a*b*b*i22-6.*a*a*b*b*b*i23-6.*a*a*a*b*b*i32+4.*a*a*a*b*b*b*i33);
+float habitatHeightWeight(float z,float knot){
+  if(z<=0.||z>=1.)return 0.;
+  float c=1.-z;
+  return (clamp(4.*c-knot+1.,0.,1.)-clamp(4.*c-knot,0.,1.))*smoothstep(0.,.09,z);
 }
-float habitatCloudColumnScale(float cluster){
-  // Original frozen-column area: span minus half the two transition widths,
-  // including the rare overlapping ramps admitted by low-frequency AA.
-  // The new broad profile area is 1.10-(.10+.16)/2=.97 H. This calibration
-  // retains reference vertical optical depth without lowering cloud count.
-  float referenceTop=.10+cluster*.18;
-  float referenceArea=referenceTop-.0625+habitatCloudOverlapIntegral(referenceTop,0.,referenceTop);
-  return referenceArea/.97;
+float habitatHeightWeightPrimitive(float z,float knot){
+  float t=clamp(z,0.,1.);
+  float value=habitatHeightRampPrimitive(1.,knot-1.)-habitatHeightRampPrimitive(1.-t,knot-1.)
+    -habitatHeightRampPrimitive(1.,knot)+habitatHeightRampPrimitive(1.-t,knot);
+  float b=.09,s=min(t,b),s2=s*s,s3=s2*s,s4=s3*s,s5=s4*s;
+  float m0=s-s3/(b*b)+.5*s4/(b*b*b);
+  float m1=.5*s2-.75*s4/(b*b)+.4*s5/(b*b*b);
+  if(knot==3.)value-=4.*m1;
+  if(knot==4.)value-=m0-4.*m1;
+  return value;
 }
-float habitatCloudHeightProfile(float altitude,float height,float weather,float cluster){
-  float base=habitatCloudBase(weather),top=habitatCloudTop(base);
-  return smoothstep(height*base,height*(base+.10),altitude)
-    *(1.-smoothstep(height*(top-.16),height*top,altitude))*habitatCloudColumnScale(cluster);
+float habitatHeightWeightAverage(float lo,float hi,float knot){
+  if(hi-lo<=.0001)return habitatHeightWeight((lo+hi)*.5,knot);
+  return max(0.,(habitatHeightWeightPrimitive(hi,knot)-habitatHeightWeightPrimitive(lo,knot))/(hi-lo));
 }
-float habitatCloudProfileIntegral(float x,float weather,float cluster){
-  float base=habitatCloudBase(weather),top=habitatCloudTop(base);
-  return (habitatSmoothIntegral(x,base,base+.10)-habitatSmoothIntegral(x,top-.16,top))*habitatCloudColumnScale(cluster);
-}
-float habitatCloudHeightAverage(float lo,float hi,float height,float weather,float cluster){
-  float a=lo/height,b=hi/height;
-  // Below 1e-4 H, the midpoint rule avoids subtraction cancellation; its
-  // interval is less than .1% of the narrowest profile transition width.
-  if(b-a<=.0001)return habitatCloudHeightProfile((lo+hi)*.5,height,weather,cluster);
-  float integral=habitatCloudProfileIntegral(b,weather,cluster)-habitatCloudProfileIntegral(a,weather,cluster);
-  return clamp(integral/(b-a),0.,1.);
+vec4 habitatHeightWeights(float lo,float hi,float height,float weather){
+  float base=habitatCloudBase(weather);
+  float a=(lo/height-base)/1.10,b=(hi/height-base)/1.10;
+  return vec4(habitatHeightWeightAverage(a,b,1.),habitatHeightWeightAverage(a,b,2.),
+    habitatHeightWeightAverage(a,b,3.),habitatHeightWeightAverage(a,b,4.));
 }
 float habitatCloudRadialMinimum(float px,float pz,float dx,float dz,float halfSpan){
   float planar=dx*dx+dz*dz;
@@ -169,69 +142,39 @@ vec2 habitatCloudWeather(vec3 point,float groundRadius,vec3 seed){
   return habitatWeatherField(habitatCloudGeography(point,groundRadius,seed),uHabitatClimate);
 }
 float habitatCloudDensity(vec3 point,vec3 unitRay,float footprint,float rayFootprint,vec4 shell,vec2 gap,float height){
-  // The explicit disabled/default lease is a 1³ zero field. Avoid running
-  // weather and lighting work for ordinary landmarks borrowing that lease.
   if(textureSize(uHabitatCloudNoise,0).x==1)return 0.;
   float edge=habitatAirEdge(point,shell,gap,height);
   if(edge<=0.)return 0.;
   vec3 seed=habitatWeatherSeed(uPhase);
-  // Only weather is a ground-projected column. Projecting the billow field
-  // too made every high cluster value a vertically extruded rectangular mask;
-  // weak erosion could never break its saturated, flat slab interior.
-  vec2 weatherValues=habitatCloudWeather(point,shell.y,seed);
-  float weather=weatherValues.x,envelope=weatherValues.y;
-  // Canonical weather thresholds retain their geographic meaning. Density
-  // means below are newly measured for the four-knot operator and include
-  // the profile/cluster correlation; product .223/.0368 are not reused.
-  float mean=HABITAT_CONDENSATION_WEATHER_MEAN[uHabitatClimate];
-  // Exact zero support of the existing coverage equation. Once weather's
-  // pixel-area mean starts blending in, this shortcut is no longer valid.
-  // Cached thresholded coverage can be nonzero even when interpolated raw
-  // weather lies below threshold. Test its actual support, not that raw value.
-  if(envelope<=0.&&footprint/6500.<=.3&&rayFootprint/6500.<=.3)return 0.;
-  float heightWeather=weather;
+  vec2 values=habitatCloudWeather(point,shell.y,seed);
+  float weather=values.x,envelope=values.y;
+  float weatherFilter=smoothstep(.3,1.1,footprint/6500.);
+  if(envelope<=0.&&weatherFilter==0.&&rayFootprint/6500.<=.3)return 0.;
   if(rayFootprint/6500.>.3){
-    // A long grazing cell also spans the nonperiodic weather field. Filter
-    // its thresholded coverage at two fixed Gauss offsets; averaging raw
-    // weather and thresholding later would fill clear sky incorrectly.
     vec3 delta=unitRay*(rayFootprint/uBodyRadius*.2886751345948129);
-    vec2 before=habitatCloudWeather(point-delta,shell.y,seed);
-    vec2 after=habitatCloudWeather(point+delta,shell.y,seed);
+    vec2 before=habitatCloudWeather(point-delta,shell.y,seed),after=habitatCloudWeather(point+delta,shell.y,seed);
     envelope=habitatWeatherCoverage(envelope,before.y,after.y,rayFootprint);
-    heightWeather=mix(weather,(before.x+after.x)*.5,smoothstep(.3,1.1,rayFootprint/6500.));
+    weather=mix(weather,(before.x+after.x)*.5,smoothstep(.3,1.1,rayFootprint/6500.));
   }
-  if(envelope<=0.&&footprint/6500.<=.3)return 0.;
-  vec3 body=HABITAT_CLOUD_FRAME*(point*uBodyRadius+seed);
-  float cluster=bodyNoise(body/1800.+vec3(17.,31.,11.));
-  // The explicit C=0 knot is zero. This exact support shortcut is valid
-  // only before the unresolved-cluster density moment begins blending in.
-  if(cluster-.05<=.52&&max(footprint,rayFootprint)/1800.<=.3)return 0.;
-  heightWeather=mix(heightWeather,.5,smoothstep(.3,1.1,footprint/6500.));
-  float heightCluster=mix(cluster,.5,smoothstep(.3,1.1,max(footprint,rayFootprint)/1800.));
+  if(envelope<=0.&&weatherFilter==0.)return 0.;
   float halfSpan=rayFootprint*.5/uBodyRadius;
   float nearRadius=habitatCloudRadialMinimum(point.x,point.z,unitRay.x,unitRay.z,halfSpan);
   float farRadius=max(length(point.xz-unitRay.xz*halfSpan),length(point.xz+unitRay.xz*halfSpan));
-  // Optical prefilter: hold this sample's weather/cluster shape fixed and
-  // analytically average its height profile over the actual radial-height
-  // range of the ray cell. The interior closest point matters at grazing
-  // incidence. This is a height-box approximation, not new cloud geometry.
-  float profile=habitatCloudHeightAverage(shell.y-farRadius,shell.y-nearRadius,height,heightWeather,heightCluster);
-  if(profile<=0.)return 0.;
-  // Cluster now selects a condensation knot instead of multiplying the
-  // entire billow by a soft opacity mask. Keep the same world-fixed query.
-  float c=smoothstep(.52,.68,cluster-.05);
-  float mesoFilter=smoothstep(.3,1.1,max(footprint,rayFootprint)/1800.);
-  float currentProfileScale=habitatCloudColumnScale(heightCluster);
-  vec4 massWeights=mix(habitatCondensationWeights(c)*habitatCloudColumnScale(cluster),
-    HABITAT_CONDENSATION_PROFILE_MEAN,mesoFilter);
+  // Height/C is the sole vertical owner. Average its joint weights over the
+  // actual radial-height box before the single, unchanged RGBA texture query.
+  float lo=shell.y-farRadius,hi=shell.y-nearRadius;
+  vec4 massWeights=habitatHeightWeights(lo,hi,height,weather);
+  vec2 weatherMean=HABITAT_HEIGHT_WEATHER[uHabitatClimate];
+  vec4 farWeights=habitatHeightWeights(lo,hi,height,weatherMean.y);
+  if(dot(massWeights,vec4(1.))+weatherFilter*dot(farWeights,vec4(1.))<=0.)return 0.;
+  vec3 body=HABITAT_CLOUD_FRAME*(point*uBodyRadius+seed);
   vec4 channels=habitatCloudBillows(body,footprint);
-  // The profile outside already contains currentProfileScale. Dividing it
-  // here lets the unresolved moment include A(cluster)-density correlation,
-  // rather than incorrectly multiplying E[A] by E[density]. A is positive
-  // throughout the internal cluster domain; no denominator fallback is used.
-  float local=envelope*dot(channels,massWeights)/(currentProfileScale*uHabitatCloudNormalizer);
-  float density=mix(local,mean,smoothstep(.3,1.1,footprint/6500.));
-  return edge*profile*density;
+  float local=envelope*dot(channels,massWeights);
+  // Unresolved weather uses the newly measured envelope area and conditional
+  // raw-weather mean for its small base shift. Channel means are linear mip
+  // means of this same V27 tile, not old cluster/profile conditional moments.
+  float farMean=weatherMean.x*dot(HABITAT_HEIGHT_CHANNEL_MEANS,farWeights);
+  return edge*mix(local,farMean,weatherFilter)/uHabitatCloudNormalizer;
 }
 float habitatCellBoundary(float lo,float hi,float index,float samples){
   return index>=samples?hi:lo+(hi-lo)*index/samples;

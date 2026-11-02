@@ -384,7 +384,12 @@ The embedding app may provide four borrowed rock/ground colour and OpenGL-normal
 maps with positive tile widths and measured linear RGB means. World-fixed
 triplanar sampling uses explicit derivatives; resolved colour detail modulates
 the existing biome around its unit mean rather than changing the biome during
-the distance fade. This does not add geometry or collision. Without that optional
+the distance fade. The CPU reduces each map's camera origin to a tile phase
+before float32 upload; the shader adds the short ray-hit offset and takes its
+derivatives there. This preserves the same body-fixed field while retaining
+small coordinate changes near a million-unit body. Two reusable vector uniforms
+hold the phases; no image copy, new texture or camera-following material is used.
+This does not add geometry or collision. Without that optional
 set the public engine retains its procedural materials. The app owns image-map
 loading and disposal; body slots own only their uniforms and numeric textures.
 Marine land and beach coverage follow the retained physical terrain's height
@@ -397,17 +402,31 @@ Cloud billows use a leased, stationary 128-cubed RGBA8 density tile: 8 MiB at th
 base level, 9,586,980 bytes including mip levels, with an 8192-world-unit period.
 Four coverage knots store nonlinear density before mip averaging; the shader
 interpolates these stored densities instead of applying a threshold to averaged
-potential. This four-knot artistic model is not the exact continuous narrow
-threshold and not a physical condensation solver. Profile-correlated moments
-and four climate means calibrate unresolved coverage. One measured global
-normalizer is a density denominator, not a channel mean. Finite CPU calibration
-observed broad per-climate mass differences of -0.55% to +0.79% and fixed-ring
-column differences of +0.14% to +3.76%; these are not whole-universe conservation
-guarantees. A recorded cold tile build took about 546 ms. One 3D texture lookup
-is retained, but storage and texel bandwidth increased fourfold; no measured
-GPU performance improvement is claimed. Each active ring may also own a cylindrical RG8 weather
+potential. A connected periodic gradient potential and calibrated marginal
+distribution form the tile. The sole height owner sets `C=1-z`, where
+`z=(altitude/H-base(weather))/1.10`, with a smooth lower condensation edge over
+the first .09 of that interval. The support of each puff contracts with height;
+no independent spatial cluster or final flat-top profile cuts it again.
+Piecewise-linear knot weights and the lower-edge polynomial have a shared
+analytic integral. Their joint weights are averaged over the finite radial
+height box before the one 3D lookup. Four actual tile means and measured
+weather coverage/weighted-base expectations supply unresolved density.
+This is a four-knot optical shape model and finite height-box filtering,
+not a physical condensation solver or exact curved-ray quadrature.
+
+The measured density normalizer is 2.526363685071026. Broad four-theme column
+mass sums match the earlier model; an independent fixed ring has 12--18% less
+column mass, more nonzero columns and lower peak optical depths. These changes
+are retained as limits of the calibration, not conservation or performance
+claims. The weighted-base approximation's measured profile L1 error is
+.73--3.59%. Texture storage and texel bandwidth remain fourfold the original
+R8 model, and active support changes can also change GPU work. Each active ring
+may also own a cylindrical RG8 weather
 cache, 4096 or 8192 by 128 texels (1 or 2 MiB), generated from the same analytic
-weather field. Interpolation and quantization are approximations, not identical
+weather field. A stationary 13,000-unit warp bends the original 6,500-unit
+coverage field; analytic evaluation and baking consume the same field. It uses
+four noise evaluations per bake texel instead of one, while the density path
+no longer evaluates an independent cluster. Interpolation and quantization are approximations, not identical
 images. This cache covers weather/coverage only, not three-dimensional billows
 or the complete cloud column; unsupported dimensions or texture capacity retain
 the analytic path.

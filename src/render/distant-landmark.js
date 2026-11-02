@@ -161,6 +161,7 @@ uniform sampler2D uHabitatRockColor,uHabitatRockNormal,uHabitatGroundColor,uHabi
 uniform bool uHasHabitatMaterials;
 uniform vec2 uHabitatMaterialTileSize;
 uniform vec3 uHabitatRockColorMean,uHabitatGroundColorMean;
+uniform vec3 uHabitatRockPhase,uHabitatGroundPhase;
 ${COSMIC_BODY_NOISE_GLSL}
 float plateSeam(float p,float footprint){
   float edge=min(fract(p),1.-fract(p));
@@ -253,6 +254,7 @@ export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null,
     uHabitatGroundColor:{value:habitatMaterials===null?null:habitatMaterials.groundColor},
     uHabitatGroundNormal:{value:habitatMaterials===null?null:habitatMaterials.groundNormal},
     uHabitatMaterialTileSize:{value:new THREE.Vector2(habitatMaterials===null?1:habitatMaterials.rockTileSize,habitatMaterials===null?1:habitatMaterials.groundTileSize)},
+    uHabitatRockPhase:{value:new THREE.Vector3()},uHabitatGroundPhase:{value:new THREE.Vector3()},
     uHabitatRockColorMean:{value:new THREE.Vector3().fromArray(habitatMaterials===null?[1,1,1]:habitatMaterials.rockColorMean)},
     uHabitatGroundColorMean:{value:new THREE.Vector3().fromArray(habitatMaterials===null?[1,1,1]:habitatMaterials.groundColorMean)},
     uHabitatClimate: {value:0}, uHabitatEcology:{value:new THREE.Vector3(RING_HABITAT_ECOLOGY[0].forestCeiling,RING_HABITAT_ECOLOGY[0].snowLine,RING_HABITAT_ECOLOGY[0].treeDensity)}, uHabitatTerrain:{value:habitatTerrain},uHabitatGroupCount:{value:0},
@@ -286,6 +288,18 @@ export function setCosmicBody(uniforms, body) {
   uniforms.uBodyRadius.value = radius;
   uniforms.uBodyCenter.value.fromArray(body.center).divideScalar(radius);
   uniforms.uBodyFrame.value.fromArray(body.frame);
+  if(uniforms.uHasHabitatMaterials.value){
+    // Reduce the camera origin to a tile phase before float32 upload. The
+    // shader adds the ray hit offset, retaining the same body-fixed texture.
+    const c=body.center,f=body.frame,phase=body.phase;
+    const x=-(f[0]*c[0]+f[3]*c[1]+f[6]*c[2])+phase*19013;
+    const y=-(f[1]*c[0]+f[4]*c[1]+f[7]*c[2])+phase*7301;
+    const z=-(f[2]*c[0]+f[5]*c[1]+f[8]*c[2])+phase*11027;
+    const tiles=uniforms.uHabitatMaterialTileSize.value,rx=x/tiles.x,ry=y/tiles.x,rz=z/tiles.x;
+    const gx=x/tiles.y,gy=y/tiles.y,gz=z/tiles.y;
+    uniforms.uHabitatRockPhase.value.set(rx-Math.floor(rx),ry-Math.floor(ry),rz-Math.floor(rz));
+    uniforms.uHabitatGroundPhase.value.set(gx-Math.floor(gx),gy-Math.floor(gy),gz-Math.floor(gz));
+  }
   uniforms.uLight.value.fromArray(body.light).normalize();
   uniforms.uTint.value.fromArray(body.tint);
   uniforms.uPhase.value = body.phase;

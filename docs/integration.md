@@ -226,7 +226,13 @@ its material phase tidally locked without changing the sphere's collision.
 Surface detail is fixed in body space and filtered by projected footprint.
 Ring mountains use the same retained triangles/BVH for rendering and collision;
 additional material normals do not displace that surface. Marine shorelines
-follow physical terrain height; the old-gold theme keeps its dry deck. The gas atmosphere
+follow physical terrain height; the old-gold theme keeps its dry deck. Borrowed
+rock/ground scans use CPU-reduced tile phases and short ray-hit offsets, retaining
+body-fixed texture coordinates near large bodies. `setCosmicBody` derives these
+phases from the physical camera-relative center and frame supplied by the host.
+Inner-ring cloud density uses a single height-conditioned four-knot shape;
+its optical approximation and finite calibration limits are recorded in physics.
+The gas atmosphere
 keeps eight density samples and integrates each cell's lit portion across the
 planet shadow, avoiding discrete shadow bands. This remains an approximate
 single-scattering column.

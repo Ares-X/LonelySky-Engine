@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import * as THREE from 'three';
-import {acquireHabitatCloudNoise,HABITAT_CLOUD_NOISE_SIZE,HABITAT_CLOUD_NOISE_PERIOD,HABITAT_CONDENSATION_NORMALIZER,HABITAT_CONDENSATION_CLUSTER_PROFILE_WEIGHTS,HABITAT_CONDENSATION_CLIMATE_MEANS} from '../../src/render/ring-habitat-cloud-noise.js';
+import {acquireHabitatCloudNoise,HABITAT_CLOUD_NOISE_SIZE,HABITAT_CLOUD_NOISE_PERIOD,HABITAT_CONDENSATION_NORMALIZER,HABITAT_HEIGHT_CHANNEL_MEANS,HABITAT_HEIGHT_WEATHER} from '../../src/render/ring-habitat-cloud-noise.js';
 
 function sample(texture,p,channel=0){
   const {data,width:n}=texture.image;
@@ -39,6 +39,7 @@ test('one bounded RGBA8 tile stores four ordered density knots with a joint norm
     assert.equal('mean' in lease,false,'the calibration denominator must not masquerade as a raw texture mean');
     assert.ok(Number.isFinite(lease.normalizer)&&lease.normalizer>0);
     assert.ok(totals.every(sum=>Math.abs(sum/(255*128**3)-lease.normalizer)>.01),'channel means and joint calibration have different semantics');
+    for(let k=0;k<4;k++)assert.ok(Math.abs(totals[k]/(255*128**3)-HABITAT_HEIGHT_CHANNEL_MEANS[k])<1e-12,'coarse density consumes actual linear mip channel means');
     for(const delta of [[256,0,0],[0,256,0],[0,0,256]]){
       let variation=0;
       for(let i=0;i<40;i++){
@@ -50,9 +51,15 @@ test('one bounded RGBA8 tile stores four ordered density knots with a joint norm
   }finally{lease.release();}
 });
 
-test('calibrated moment arrays are immutable and preserve their finite four-channel contracts',()=>{
-  for(const values of [HABITAT_CONDENSATION_CLUSTER_PROFILE_WEIGHTS,HABITAT_CONDENSATION_CLIMATE_MEANS]){
-    assert.equal(values.length,4);assert.ok(values.every(value=>Number.isFinite(value)&&value>0));
+test('height channel means and climate weather-area calibration are finite immutable owner data',()=>{
+  assert.equal(HABITAT_HEIGHT_CHANNEL_MEANS.length,4);
+  assert.ok(HABITAT_HEIGHT_CHANNEL_MEANS.every((value,k)=>Number.isFinite(value)&&value>0&&value<=1&&(k===0||value>=HABITAT_HEIGHT_CHANNEL_MEANS[k-1])));
+  assert.equal(HABITAT_HEIGHT_WEATHER.length,4);
+  for(const [area,weightedRaw] of HABITAT_HEIGHT_WEATHER){
+    assert.ok(Number.isFinite(area)&&area>0&&area<1);
+    assert.ok(Number.isFinite(weightedRaw)&&weightedRaw>0&&weightedRaw<1);
+  }
+  for(const values of [HABITAT_HEIGHT_CHANNEL_MEANS,HABITAT_HEIGHT_WEATHER,...HABITAT_HEIGHT_WEATHER]){
     assert.throws(()=>{values[0]=0;},TypeError);
     assert.throws(()=>values.push(1),TypeError);
   }
