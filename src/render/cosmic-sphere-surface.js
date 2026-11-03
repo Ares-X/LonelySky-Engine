@@ -133,7 +133,11 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
     if(uHasClouds){
       // The existing map owns the belts and vortices. Sharpen only its actual
       // cloud edges against a coarser sample of that same geographic field.
-      vec2 uv=bodyUV(normal)+vec2(shear-.5,cloud-.5)*.012;
+      // The observed map owns geographic cloud shapes. Unrelated isotropic
+      // UV displacement crumpled quiet zones and every storm at once. Keep
+      // those shapes body-fixed; the existing map-edge layers below supply
+      // resolved local detail. This remains a static visual cloud material.
+      vec2 uv=bodyUV(normal);
       vec3 observed=bodyMap(uClouds,uv);
       vec2 uvDx=dFdx(uv),uvDy=dFdy(uv);
       uvDx.x-=floor(uvDx.x+.5);uvDy.x-=floor(uvDy.x+.5);
