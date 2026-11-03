@@ -16,6 +16,8 @@ import { COSMIC_DEPTH_GLSL } from '../cosmic-structures.js';
 import { COSMIC_BODY_INTERSECTIONS_GLSL, COSMIC_BODY_SURFACE_GLSL, COSMIC_BODY_NOISE_GLSL, cosmicBodyUniforms, setCosmicBody } from './distant-landmark.js';
 import {RING_HABITAT_AIR_GLSL,RING_HABITAT_ATMOSPHERE_GLSL} from './ring-habitat-atmosphere.js';
 
+const STELLAR_LIMB_SCALE_HEIGHT=.0015,STELLAR_LIMB_OUTER=1.012;
+
 const vertexShader = /* glsl */`
 out vec3 worldRay;
 uniform mat4 uInverseProjection;
@@ -178,7 +180,33 @@ void main(){
     #include <colorspace_fragment>
     return;
   }
-  // updateEntry enables this layer only for gas giants or rings. The ring
+
+  if(uBodyKind==4){
+    // A thin emissive display layer, not a magnetic/plasma solver. Its fixed
+    // body-relative scale is independent of the camera and photosphere gain.
+    const float scaleHeight=${STELLAR_LIMB_SCALE_HEIGHT},outer=${STELLAR_LIMB_OUTER};
+    float along=dot(origin,ray),perpendicular=dot(cross(origin,ray),cross(origin,ray));
+    float disc=outer*outer-perpendicular;if(disc<=0.)discard;
+    float root=sqrt(disc),lo=max(minimum,-along-root),hi=min(maximum,-along+root);
+    float innerDisc=1.-perpendicular;
+    if(innerDisc>=0.){float innerRoot=sqrt(innerDisc),front=-along-innerRoot,back=-along+innerRoot;if(back>minimum){if(front<=minimum)discard;hi=min(hi,front);}}
+    if(hi<=lo)discard;
+    float stepSize=(hi-lo)/16.,column=0.;
+    for(int i=0;i<16;i++){
+      float node=(floor(float(i)*.5)+.5+(mod(float(i),2.)-.5)*.577350269)*2.;
+      float radius=length(origin+ray*(lo+node*stepSize));
+      column+=exp(-(radius-1.)/scaleHeight)*stepSize/scaleHeight;
+    }
+    if(column<=.00001)discard;
+    vec3 tint=mix(vec3(1.,.20,.045),vec3(.12,.42,1.),step(uTint.r,uTint.b));
+    bodyColor=vec4(tint*(.06*column*uVisibility),1.);
+    bodyDepth(direction,hi*uBodyRadius);
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
+    return;
+  }
+
+  // updateEntry enables this layer for gas giants, rings or the thin stellar layer. The ring
   // integral returned above; the remaining path is the finite gas shell.
   float height=.006*uSphereRadius,outer=uSphereRadius+height;
   float along=dot(origin,ray),perpendicular=dot(cross(origin,ray),cross(origin,ray));
@@ -219,6 +247,7 @@ function supportRadius(body) {
     return support;
   }
   let support = body.shape.radius;
+  if(body.kind==='stellar-giant')support=Math.max(support,body.radius*STELLAR_LIMB_OUTER);
   if (body.kind === 'stellar-giant' && body.prominences) for (const prominence of body.prominences)
     support = Math.max(support, body.radius * Math.hypot(.996 + prominence.radii[1], prominence.radii[0]));
   return support;
@@ -261,6 +290,21 @@ export function createCosmicBodies(options = {}) {
   const materialOptions={...options,cloudColorMean:cloudColorMean.slice()};
   // The embedding app owns optional image maps. Reject an incomplete set at
   // this public boundary, before acquiring shared textures or GPU owners.
+  const photosphere=options.photosphereMaterial;
+  if(photosphere!=null){
+    if(options.stellarTexture?.isTexture!==true)throw new TypeError('Photosphere material requires a borrowed stellar texture');
+    const rect=photosphere.uvRect;
+    if(!Array.isArray(rect)||rect.length!==4||rect.some(v=>!Number.isFinite(v)||v<0||v>1)||rect[0]>=rect[2]||rect[1]>=rect[3])
+      throw new RangeError('Photosphere UV rectangle must have positive area inside the image');
+    if(!Number.isFinite(photosphere.linearLumaMean)||photosphere.linearLumaMean<=0||photosphere.linearLumaMean>1
+      ||!Number.isFinite(photosphere.tileGranules)||photosphere.tileGranules<=0)
+      throw new RangeError('Photosphere linear mean and nominal tile scale must be positive');
+    const image=options.stellarTexture.image;
+    if(!image||!Number.isFinite(image.width)||image.width<=0||!Number.isFinite(image.height)||image.height<=0
+      ||!Number.isInteger(photosphere.maxLod)||photosphere.maxLod<0||photosphere.maxLod>Math.floor(Math.log2(Math.min(image.width,image.height))))
+      throw new RangeError('Photosphere texture dimensions and maximum LOD must be valid');
+    materialOptions.photosphereMaterial={uvRect:rect.slice(),linearLumaMean:photosphere.linearLumaMean,tileGranules:photosphere.tileGranules,maxLod:photosphere.maxLod};
+  }
   const habitatMaterials=options.habitatMaterials;
   if(habitatMaterials!=null){
     for(const key of ['rockColor','rockNormal','groundColor','groundNormal'])
@@ -405,7 +449,7 @@ export function createCosmicBodies(options = {}) {
     entry.uniforms.uHabitatGroupCount.value=0;
   };
   const updateEntry = (entry, body, camera, viewportHeight, pixelRatio, sectorIndex) => {
-    const { uniforms, opaque, overlay, atmosphere } = entry;
+    const { uniforms, opaque, overlay, atmosphere, atmosphereMaterial } = entry;
     const visibility = body.visibility ?? 1;
     if (visibility <= 0) { retireEntry(entry); return; }
     entry.active=true;
@@ -427,7 +471,9 @@ export function createCosmicBodies(options = {}) {
     const visible = screenBounds(body, camera, uniforms.uViewRotation.value, uniforms.uScreenBounds.value);
     opaque.visible = visible;
     overlay.visible = visible && (body.kind === 'gas-giant' && body.ringed === true || body.kind === 'stellar-giant' && body.prominences?.length > 0);
-    atmosphere.visible=visible&&(body.kind==='gas-giant'||body.kind==='ring'&&body.shape.parts.length>=3);
+    const atmosphereBlending=body.kind==='stellar-giant'?THREE.AdditiveBlending:THREE.NormalBlending;
+    if(atmosphereMaterial.blending!==atmosphereBlending){atmosphereMaterial.blending=atmosphereBlending;atmosphereMaterial.needsUpdate=true;}
+    atmosphere.visible=visible&&(body.kind==='stellar-giant'||body.kind==='gas-giant'||body.kind==='ring'&&body.shape.parts.length>=3);
     if (!visible) return;
     if(body.kind==='gas-giant'&&body.ringed)entry.overlay.userData.setSceneDepth=entry.ringDepthHook;
     else delete entry.overlay.userData.setSceneDepth;
@@ -518,7 +564,7 @@ export function createCosmicBodies(options = {}) {
     temporalEntry=null;temporal.dispose();
     if(rockyShadows)rockyShadows.dispose();
     geometry.dispose();
-    for (const entry of entries) { entry.shadows.dispose();if(entry.weather)entry.weather.dispose();entry.opaque.material.dispose(); entry.overlay.material.dispose(); entry.atmosphereMaterial.dispose();entry.vegetation.userData.dispose();entry.groundcover.userData.dispose();entry.vegetationFrame.body=null;entry.uniforms.uRingLattices.value.dispose();entry.uniforms.uHabitatTerrain.value.dispose();entry.uniforms.uSceneDepth.value=null;entry.uniforms.uHabitatCloudNoise.value=null;entry.uniforms.uHabitatWeatherMap.value=null;entry.opaque.clear(); }
+    for (const entry of entries) { entry.shadows.dispose();if(entry.weather)entry.weather.dispose();entry.opaque.material.dispose(); entry.overlay.material.dispose(); entry.atmosphereMaterial.dispose();entry.vegetation.userData.dispose();entry.groundcover.userData.dispose();entry.vegetationFrame.body=null;entry.uniforms.uRingLattices.value.dispose();entry.uniforms.uHabitatTerrain.value.dispose();entry.uniforms.uStellar.value=null;entry.uniforms.uHasStellarPhotosphere.value=false;entry.uniforms.uSceneDepth.value=null;entry.uniforms.uHabitatCloudNoise.value=null;entry.uniforms.uHabitatWeatherMap.value=null;entry.opaque.clear(); }
     if(debris)debris.userData.dispose();if(rocky)rocky.userData.dispose();debrisFrame.body=null;debrisFrame.bodies=null;
     if(cloudNoise){cloudNoise.release();cloudNoise=null;}emptyCloudNoise.release();emptyWeather.release();
     entries.length = 0;

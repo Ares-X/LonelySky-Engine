@@ -31,6 +31,31 @@ float photosphericCellRadiance(vec3 p,float q,out float interiorWeight){
   interiorWeight=(center*.75+lanes*.25)*resolved;
   return meanRadiance+(raw-.595551)*resolved;
 }
+// Processed observation as a body-fixed LOCAL intensity material, not an atlas.
+float photosphereProjection(vec2 p,vec2 screenX,vec2 screenY){
+  vec2 mirrored=1.-abs(fract(p*.5)*2.-1.);
+  vec2 uv=mix(uPhotosphereUV.xy,uPhotosphereUV.zw,mirrored);
+  vec2 texelScale=(uPhotosphereUV.zw-uPhotosphereUV.xy)*vec2(textureSize(uStellar,0));
+  // Mirror signs preserve derivative lengths, even at a reflection turn.
+  // The crop Jacobian and each actual plane projection are included here.
+  float texelFootprint=max(length(screenX*texelScale),length(screenY*texelScale));
+  float lod=clamp(log2(max(texelFootprint,1.)),0.,uPhotosphereParameters.z);
+  return dot(textureLod(uStellar,uv,lod).rgb,vec3(.2126,.7152,.0722));
+}
+float photosphereLocalRadiance(vec3 world,vec3 normal,vec3 screenX,vec3 screenY,float footprint,vec3 seed,float cellSize){
+  float q=footprint/cellSize;
+  if(q>=.075)return .659;
+  float tileSize=cellSize*uPhotosphereParameters.y;
+  vec3 p=(world+seed*(170.*cellSize/3200.))/tileSize;
+  vec3 dx=screenX/tileSize,dy=screenY/tileSize;
+  vec3 weights=abs(normal);weights*=weights;weights*=weights;weights*=weights;
+  weights/=weights.x+weights.y+weights.z;
+  float intensity=weights.x*photosphereProjection(p.yz,dx.yz,dy.yz)
+    +weights.y*photosphereProjection(p.zx,dx.zx,dy.zx)
+    +weights.z*photosphereProjection(p.xy,dx.xy,dy.xy);
+  float resolved=1.-smoothstep(.035,.075,q);
+  return mix(.659,.659*intensity/uPhotosphereParameters.x,resolved);
+}
 vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
   float facing=clamp(dot(normal,-ray),0.,1.),ndl=dot(normal,uLight),pixel=distance*uPixelAngle;
   float footprint=max(pixel,max(length(dFdx(point)),length(dFdy(point))))*uBodyRadius;
@@ -54,7 +79,9 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
     // detail is exactly at its mean, so the entire fine-domain work can stop.
     // Analytic chain derivatives below also avoid derivatives in divergent flow.
     vec3 screenX=dFdx(world),screenY=dFdy(world);
-    if(footprint<cellSize*.075){
+    if(uHasStellarPhotosphere){
+      radiance=photosphereLocalRadiance(world,normal,screenX,screenY,footprint,seed,cellSize);
+    }else if(footprint<cellSize*.075){
       vec3 fixedWorld=world+seed*(170.*bandScale);
       vec4 a=ringNoiseGradient(fixedWorld/(1900.*bandScale));
       vec4 b=ringNoiseGradient(fixedWorld/(2300.*bandScale)+31.7);
@@ -81,7 +108,7 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
     float activeRegion=smoothstep(.74,.88,filteredBodyNoise(normal*13.+seed,footprint/uBodyRadius*13.));
     radiance-=activeRegion*.12;
     float textureDetail=1.;
-    if(uHasStellar){
+    if(uHasStellar&&!uHasStellarPhotosphere){
       // Chromospheric source supplies restrained luminance only. Its false
       // colour never becomes the visible photosphere's red/yellow marbling.
       vec3 observed=bodyMap(uStellar,bodyUV(normal));

@@ -91,7 +91,7 @@ export function buildTerrainMesh(mesh) {
 export function createMeshTerrainWorkspace({ maxDistanceNodes = TERRAIN_MESH_NODE_CAPACITY*2, maxSweepNodes = TERRAIN_MESH_NODE_CAPACITY, maxRoots = 32768, maxRootTests = TERRAIN_MESH_FACE_CAPACITY*5/2+TERRAIN_MESH_VERTEX_CAPACITY } = EMPTY) {
   if (!positive(maxDistanceNodes) || !positive(maxSweepNodes) || !positive(maxRoots) || !positive(maxRootTests)) throw new RangeError('Mesh query budgets must be positive integers');
   return { maxDistanceNodes, maxSweepNodes, maxRoots, maxRootTests, stack: new Int32Array(32), nodeVisits: 0, tests: 0, rootCount: 0,
-    status: 'complete', reason: undefined, closest: { squared: Infinity, point: [0, 0, 0], normal: [0, 0, 0], face: -1, feature: '', edgeA: -1, edgeB: -1, vertex: -1 } };
+    status: 'complete', reason: undefined, maxFraction:1, closest: { squared: Infinity, point: [0, 0, 0], normal: [0, 0, 0], face: -1, feature: '', edgeA: -1, edgeB: -1, vertex: -1 } };
 }
 
 function fail(w, reason) { w.status = 'failed';w.reason = reason;return false; }
@@ -203,8 +203,8 @@ export function meshTerrainDistance(mesh, x, y, z, out, w) {
   return out;
 }
 
-function segmentEntry(node, x, y, z, dx, dy, dz, radius) {
-  let low = 0, high = 1;
+function segmentEntry(node, x, y, z, dx, dy, dz, radius, maximum=1) {
+  let low = 0, high = maximum;
   for (let axis = 0; axis < 3; axis++) {
     const p = axis === 0 ? x : axis === 1 ? y : z, d = axis === 0 ? dx : axis === 1 ? dy : dz;
     const min = node.min[axis] - radius, max = node.max[axis] + radius;
@@ -215,7 +215,7 @@ function segmentEntry(node, x, y, z, dx, dy, dz, radius) {
 }
 function rootTest(w) { return ++w.tests <= w.maxRootTests || fail(w, 'mesh-root-test-budget'); }
 function emit(t, w, visitor, context, faceIndex = -1) {
-  if (t < 0 || t > 1) return true;
+  if (t < 0 || t > w.maxFraction) return true;
   if (++w.rootCount > w.maxRoots) return fail(w, 'mesh-root-budget');
   if (t === 0) t = 0;
   return (faceIndex < 0 ? visitor(t, context) : visitor(t, context, faceIndex)) !== false || fail(w, 'mesh-root-visitor');
@@ -302,12 +302,12 @@ export function visitMeshTerrainSweepRoots(mesh, p, delta, radius, w, visitor, c
   while (top) {
     if (++w.nodeVisits > w.maxSweepNodes) return fail(w, 'mesh-sweep-node-budget');
     const node = mesh.nodes[stack[--top]];
-    if (segmentEntry(node, x, y, z, dx, dy, dz, radius) === Infinity) continue;
+    if (segmentEntry(node, x, y, z, dx, dy, dz, radius,w.maxFraction) === Infinity) continue;
     if (node.count > 0) {
       for (let i = node.start; i < node.start + node.count; i++)
         if (!triangleRoots(mesh, mesh.triangleOrder[i], x, y, z, dx, dy, dz, radius, w, visitor, context)) return false;
     } else {
-      const left = segmentEntry(mesh.nodes[node.left], x, y, z, dx, dy, dz, radius), right = segmentEntry(mesh.nodes[node.right], x, y, z, dx, dy, dz, radius);
+      const left = segmentEntry(mesh.nodes[node.left], x, y, z, dx, dy, dz, radius,w.maxFraction), right = segmentEntry(mesh.nodes[node.right], x, y, z, dx, dy, dz, radius,w.maxFraction);
       if (left <= right) { if (right !== Infinity) stack[top++] = node.right;if (left !== Infinity) stack[top++] = node.left; }
       else { if (left !== Infinity) stack[top++] = node.left;if (right !== Infinity) stack[top++] = node.right; }
     }

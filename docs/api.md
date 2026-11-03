@@ -502,6 +502,25 @@ and 2048 nodes per patch. This does not enable global fine terrain. Point-ray
 CCD retains finite face provenance at shared edges; positive-radius contacts
 keep their existing distance/normal calculation.
 
+Positive-radius mesh sweeps can shorten their remaining root traversal after
+the original start is strictly outside and an authoritative distance sample is
+strictly inside the same solid plus sphere. This proves an upper contact time;
+it does not itself return a hit. Earlier roots and the existing entering,
+tangent and safe-point checks still determine the result. The contact-distance
+tolerance also bounds this proof against coordinate cancellation. Separate
+instance scratch protects the active traversal. Root and query budgets remain
+unchanged; paths without an interior witness can still fail explicitly.
+
+`createCosmicBodies` accepts an optional borrowed `stellarTexture` with
+`photosphereMaterial: {uvRect, linearLumaMean, tileGranules, maxLod}`. The host
+owns image decoding, attribution, the crop and intensity calibration. The
+renderer samples local intensity in fixed body coordinates, blends three
+projections and filters unresolved detail to its mean. It does not infer
+temperature or evolve a fluid. Photo mode replaces the legacy spherical image
+modulation; omitting it retains the procedural material. Mirror tiling and
+projection blends can soften or repeat detail. The engine never disposes the
+borrowed image, and its caller must retain that image until scene retirement.
+
 The optional rocky contact-shadow owner uses one 2048-square depth/R8 target
 (20 MiB), an 8-unit texel and a bounded coverage region. It does not provide
 global terrain shadows. Repeated disposal is idempotent, and render-target,

@@ -103,6 +103,9 @@ export function createSolidWorkspace() {
   return { point: [0, 0, 0], start: [0, 0, 0], end: [0, 0, 0], probe: [0, 0, 0], scratch: [0, 0],
     lattice: createRingSurfaceWorkspace({maxCells:MAX_LATTICE_DISTANCE_CELLS}), latticeCells:0,
     terrain:createMeshTerrainWorkspace(),
+    // A contact proof runs while the root traversal stack is live. Its distance
+    // traversal therefore owns separate scratch, rather than corrupting that stack.
+    contactWorkspace:{point:[0,0,0],scratch:[0,0],partDistance:makeDistance(),terrain:createMeshTerrainWorkspace(),lattice:createRingSurfaceWorkspace({maxCells:MAX_LATTICE_DISTANCE_CELLS})},contactDistance:makeDistance(),contactPoint:[0,0,0],sweepStart:[0,0,0],sweepDelta:[0,0,0],sweepSolid:null,sweepRadius:0,sweepLower:0,sweepSpan:1,pruneTerrain:false,contactProofs:0,meshSweepNodes:0,meshSweepTests:0,meshSweepRoots:0,
     distance: makeDistance(), partDistance: makeDistance(), roots: Array.from({ length: 5 }, () => new Float64Array(16)), rootCounts: new Uint8Array(5),
     coefficients: Array.from({ length: 5 }, () => new Float64Array(5)), candidates: new Float64Array(1024), candidateCount: 0, evaluations: 0, maxIterations: 32768,
     pointMode: false, pointMeshes: null, pointFaces: null, terrainGroupIndex: -1, pointNormal: makeDistance(),
@@ -181,6 +184,7 @@ function polynomial(w, degree, t) {
   return result;
 }
 const ROOT_LIMIT = Symbol('solid root budget');
+const CONTACT_DISTANCE_TOLERANCE=1e-6;
 // Isolate polynomial roots between derivative roots. Monotonic intervals have
 // at most one crossing; even roots are derivative roots and represent tangency.
 function polynomialRoots(w, degree) {
@@ -299,6 +303,17 @@ function latticeRoots(part,p,d,radius,w){
 function terrainRoot(t,w,faceIndex=-1){
   if(++w.evaluations>w.maxIterations)throw ROOT_LIMIT;
   const at=w.candidateCount++;w.candidates[at]=t;
+  if(w.pruneTerrain&&t<w.terrain.maxFraction){
+    const globalT=w.sweepLower+t*w.sweepSpan,p=w.contactPoint;
+    for(let axis=0;axis<3;axis++)p[axis]=w.sweepStart[axis]+w.sweepDelta[axis]*globalT;
+    const distance=solidDistance(w.sweepSolid,p,w.contactDistance,w.contactWorkspace).distance;
+    const tolerance=Math.max(CONTACT_DISTANCE_TOLERANCE,64*Number.EPSILON*Math.max(1,w.sweepRadius,w.sweepSolid.boundsRadius??1));w.contactProofs++;
+    // The verified original start is outside, this actual point is strictly
+    // inside the authoritative solid+sphere union. Continuity proves contact
+    // before this upper time. Never return this interior point as the TOI.
+    // All earlier analytic roots, including grazing/other components, remain.
+    if(distance<w.sweepRadius-tolerance)w.terrain.maxFraction=Math.min(1,t+2e-14);
+  }
   if(w.pointMode){w.pointMeshes[at]=faceIndex<0?-1:w.terrainGroupIndex;w.pointFaces[at]=faceIndex;}
 
   return true;
@@ -323,7 +338,7 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
   if (!Number.isInteger(maxIterations) || maxIterations < 1) throw new RangeError('Solid sweep budget must be a positive integer');
   const w = workspace ?? createSolidWorkspace(), result = out ?? w.result;
   result.status = 'clear'; result.fraction = 1; result.safeFraction = 1; result.feature = ''; result.part = -1; result.reason = undefined;
-  w.evaluations = 0; w.maxIterations = maxIterations; w.candidateCount = 1; w.candidates[0] = 0;
+  w.contactProofs=0;w.meshSweepNodes=0;w.meshSweepTests=0;w.meshSweepRoots=0;w.terrain.maxFraction=1;w.pruneTerrain=false;w.evaluations = 0; w.maxIterations = maxIterations; w.candidateCount = 1; w.candidates[0] = 0;
   let hasLattice=false;
   if(solid.shape.type==='compound')for(const part of solid.shape.parts)if(part.surfaceLattice){hasLattice=true;break;}
   // Every emitted terrain candidate consumes the global evaluation budget.
@@ -355,6 +370,13 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
     span = upper - lower;
     for (let axis = 0; axis < 3; axis++) { p[axis] += d[axis] * lower; d[axis] *= span; }
   }
+  if(hasTerrain&&radius>0){
+    w.sweepRadius=radius;w.sweepLower=lower;w.sweepSpan=span;
+    for(let axis=0;axis<3;axis++){w.sweepStart[axis]=start[axis];w.sweepDelta[axis]=end[axis]-start[axis];}
+    const tolerance=Math.max(CONTACT_DISTANCE_TOLERANCE,64*Number.EPSILON*Math.max(1,radius,solid.boundsRadius??1));
+    w.pruneTerrain=solidDistance(solid,start,w.contactDistance,w.contactWorkspace).distance>radius+tolerance;
+    w.sweepSolid=solid;
+  }
   try {
     if (solid.shape.type === 'sphere') pointRoots(w, p[0], p[1], p[2], d[0], d[1], d[2], radius + solid.shape.radius);
     else {
@@ -369,11 +391,15 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
         if(!visitMeshTerrainSweepRoots(mesh,p,d,radius,w.terrain,terrainRoot,w)){
           result.status='failed';result.reason=w.terrain.reason;result.fraction=0;result.safeFraction=0;return result;
         }
+        w.meshSweepNodes+=w.terrain.nodeVisits;w.meshSweepTests+=w.terrain.tests;w.meshSweepRoots+=w.terrain.rootCount;
       }
     }
   } catch (error) {
     if (error !== ROOT_LIMIT) throw error;
     result.status = 'failed'; result.reason = 'solid-root-budget'; result.fraction = 0; result.safeFraction = 0; return result;
+  } finally {
+    // A reusable query workspace must not retain a retired body's fine mesh.
+    w.sweepSolid=null;
   }
   sortCandidates(w);
   const mx = end[0] - start[0], my = end[1] - start[1], mz = end[2] - start[2], travel = Math.hypot(mx, my, mz);
@@ -399,7 +425,7 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
       pointFaceNormal(solid, solid.shape.terrainGroups[w.pointMeshes[i]], w.pointFaces[i], w.pointNormal);n = w.pointNormal.normal;
     }
     const entering = mx * n[0] + my * n[1] + mz * n[2];
-    if (Math.abs(dist.distance - radius) > 1e-6) continue;
+    if (Math.abs(dist.distance - radius) > CONTACT_DISTANCE_TOLERANCE) continue;
     const grazing = 1e-10 * Math.max(1, travel);
     // A tangent starting on a concave inner wall enters at second order. Its
     // open interior interval was established above even though the first

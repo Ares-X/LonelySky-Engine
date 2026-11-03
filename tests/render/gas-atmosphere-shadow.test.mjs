@@ -89,14 +89,15 @@ test('actual shadow kernel is invariant under a rigid body-frame rotation',()=>{
   assert.ok(Math.abs(actual-denseLitAbsorbed(origin,ray,rotatedSun,1,fixture.lo,fixture.hi,extinction))<1.e-5);
 });
 
-test('the direct atmosphere consumer enables only gas giants and complete habitats',()=>{
+test('the direct optical consumer enables gas, stellar limbs and complete habitats',()=>{
   const group=createCosmicBodies(),camera=new THREE.PerspectiveCamera(65,1.6,.5,220000);
   camera.updateMatrixWorld();
   const body={id:'atmosphere-consumer',radius:1000000,center:[0,0,-4000000],frame,light:sun,tint:[.5,.58,.64],phase:.3};
   try{
     for(const kind of ['gas-giant','dark-world','moon','stellar-giant']){
       group.userData.update({body:{...body,kind,shape:{type:'sphere',radius:body.radius}},camera,viewportHeight:1000,pixelRatio:1});
-      assert.equal(atmosphere(group).visible,kind==='gas-giant',kind);
+      assert.equal(atmosphere(group).visible,kind==='gas-giant'||kind==='stellar-giant',kind);
+      assert.equal(atmosphere(group).material.blending,kind==='stellar-giant'?THREE.AdditiveBlending:THREE.NormalBlending);
     }
     const parts=cosmicRingParts({...body,halfWidth:.02,thickness:.0005,broken:false,theme:'silver-dust',seed:'atmosphere-consumer'});
     group.userData.update({body:{...body,kind:'ring',shape:{type:'compound',parts}},camera,viewportHeight:1000,pixelRatio:1});

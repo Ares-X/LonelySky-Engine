@@ -10,6 +10,51 @@ import {createRingSurfaceLattice} from '../../src/ring-surface-lattice.js';
 import {NebulaRenderPass} from '../../src/render/nebula-render-pass.js';
 
 const frame = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+test('local photosphere metadata is copied and slots borrow one image through retirement', () => {
+  const image = new THREE.Texture({width: 64, height: 64});
+  const metadata = {uvRect: [.125, .125, .875, .875], linearLumaMean: .42, tileGranules: 19, maxLod: 2};
+  const group = createCosmicBodies({stellarTexture: image, photosphereMaterial: metadata});
+  const camera = new THREE.PerspectiveCamera(65, 1, .5, 220000);
+  const bodies = [{visibility: 0}, {visibility: 0}];
+  let imageDisposals = 0;
+  image.addEventListener('dispose', () => imageDisposals++);
+  try {
+    metadata.uvRect[0] = 0; metadata.linearLumaMean = 1;
+    group.userData.update({bodies, camera, viewportHeight: 1000});
+    const slots = group.children.filter(object => object.name === 'Cosmic solid surface');
+    assert.equal(slots.length, 2);
+    const uniforms = slots.map(object => object.material.uniforms);
+    const identities = uniforms.map(u => [u.uStellar.value, u.uPhotosphereUV.value, u.uPhotosphereParameters.value]);
+    for (const u of uniforms) {
+      assert.equal(u.uStellar.value, image);
+      assert.equal(u.uHasStellarPhotosphere.value, true);
+      assert.equal(u.uPhotosphereUV.value.x, .125);
+      assert.equal(u.uPhotosphereParameters.value.x, .42);
+    }
+    for (let i = 0; i < 100; i++) group.userData.update({bodies, camera, viewportHeight: 1000});
+    for (let i = 0; i < uniforms.length; i++)
+      assert.deepEqual([uniforms[i].uStellar.value, uniforms[i].uPhotosphereUV.value, uniforms[i].uPhotosphereParameters.value], identities[i]);
+    group.userData.dispose(); group.userData.dispose();
+    for (const u of uniforms) {
+      assert.equal(u.uStellar.value, null);
+      assert.equal(u.uHasStellarPhotosphere.value, false);
+    }
+    assert.equal(imageDisposals, 0);
+  } finally { group.userData.dispose(); image.dispose(); }
+  assert.equal(imageDisposals, 1);
+});
+
+test('photosphere entry rejects incomplete borrowed material metadata', () => {
+  const image = new THREE.Texture({width: 64, height: 64});
+  const valid = {uvRect: [.125, .125, .875, .875], linearLumaMean: .42, tileGranules: 19, maxLod: 2};
+  try {
+    assert.throws(() => createCosmicBodies({photosphereMaterial: valid}), TypeError);
+    for (const change of [{uvRect: [0, 1, 0, 1]}, {linearLumaMean: 0}, {tileGranules: 0}, {maxLod: 7}])
+      assert.throws(() => createCosmicBodies({stellarTexture: image, photosphereMaterial: {...valid, ...change}}), RangeError);
+  } finally { image.dispose(); }
+});
+
 const SUPPORT_ROW_OFFSET=64*4;
 // Independent retained oracle for the former uniform support sphere. Tests
 // check both its geometric enclosure and its exact former float32 upload.
@@ -637,6 +682,24 @@ test('gas optical depth belongs to its own transparent pass independently of pla
     body.kind='dark-world';update();assert.equal(air.visible,false);
     group.userData.update({body:null,camera,viewportHeight:720});assert.equal(group.visible,false);
   }finally{group.userData.dispose();}
+});
+
+test('stellar additive air retires when the same slot becomes a gas or solid world', () => {
+  const {group, body, update} = fixture('stellar-giant');
+  try {
+    update();
+    const surface = group.children[0], air = surface.children[0];
+    assert.equal(air.visible, true);
+    assert.equal(air.material.blending, THREE.AdditiveBlending);
+    assert.equal(air.material.depthWrite, false);
+    assert.equal(air.material.uniforms, surface.material.uniforms);
+    body.kind = 'gas-giant'; body.ringed = false; update();
+    assert.equal(surface.children[0], air);
+    assert.equal(air.visible, true);
+    assert.equal(air.material.blending, THREE.NormalBlending);
+    body.kind = 'dark-world'; update();
+    assert.equal(air.visible, false);
+  } finally { group.userData.dispose(); }
 });
 
 test('raised structures upload every slab and conservative ray supports enclose the curved sidewalls', () => {

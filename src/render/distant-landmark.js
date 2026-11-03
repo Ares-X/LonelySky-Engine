@@ -151,6 +151,9 @@ float plasmaCast(vec3 origin,vec3 ray,out float nearest){
 export const COSMIC_BODY_SURFACE_GLSL = /* glsl */`
 uniform sampler2D uSurface,uClouds,uStellar;
 uniform bool uHasSurface,uHasClouds,uHasStellar;
+uniform bool uHasStellarPhotosphere;
+uniform vec4 uPhotosphereUV;
+uniform vec3 uPhotosphereParameters;
 uniform vec3 uCloudColorMean;
 uniform sampler2D uHabitatRockColor,uHabitatRockNormal,uHabitatGroundColor,uHabitatGroundNormal;
 uniform bool uHasHabitatMaterials;
@@ -227,7 +230,7 @@ ${COSMIC_SPHERE_SURFACE_GLSL}
 
 // cloudColorMean is copied numeric metadata, validated at createCosmicBodies.
 // Its unit default preserves low-level callers with uncalibrated modulation maps.
-export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, cloudColorMean = [1,1,1], stellarTexture = null, habitatMaterials = null } = {}) {
+export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null, cloudColorMean = [1,1,1], stellarTexture = null, photosphereMaterial = null, habitatMaterials = null } = {}) {
   // This optional set is borrowed from the embedding app. The public engine
   // retains its procedural material path without game-owned image assets.
   // The slot owns this numeric metadata texture. Its three materials share it;
@@ -264,6 +267,9 @@ export function cosmicBodyUniforms({ surfaceTexture = null, cloudTexture = null,
     uClouds: { value: cloudTexture }, uHasClouds: { value: Boolean(cloudTexture) },
     uCloudColorMean: { value: new THREE.Vector3().fromArray(cloudColorMean) },
     uStellar: { value: stellarTexture }, uHasStellar: { value: Boolean(stellarTexture) },
+    uHasStellarPhotosphere:{value:photosphereMaterial!==null},
+    uPhotosphereUV:{value:new THREE.Vector4().fromArray(photosphereMaterial===null?[0,0,1,1]:photosphereMaterial.uvRect)},
+    uPhotosphereParameters:{value:new THREE.Vector3(photosphereMaterial===null?1:photosphereMaterial.linearLumaMean,photosphereMaterial===null?1:photosphereMaterial.tileGranules,photosphereMaterial===null?0:photosphereMaterial.maxLod)},
   };
 }
 
