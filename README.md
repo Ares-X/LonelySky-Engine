@@ -219,6 +219,17 @@ For the existing radius power law1.7, exponent1/1.7 gives the finite-density
 continuation used by the current consumer; arbitrary parameters are not a claim
 of a physical cluster model. The provider is fixed for an instance's lifetime.
 
+`createCosmos({coreRadiometry})` optionally adds a bounded artistic distance
+response for one ellipsoidal point population per active batch. With descriptor
+support indices enabled, the creation-time provider returns `null` or immutable
+`{coreRadius, axes: [x,y,z], maximumExtraGain}`. Core radius is relative to the
+descriptor radius; positive axes define its ellipsoidal metric. The response
+fades in between four and one core radii, retaining existing points, colours,
+kernel sizes and quality prefixes. The caller owns its source/HDR gain budget.
+This is a light proxy, not calibrated stellar irradiance or an entity collider.
+Omitting the option retains the original material, with no radiometry uniforms
+or additional math objects.
+
 Solid overlap recovery bisects the initial escape axis with a currently selected
 solid normal to avoid grazing later surfaces. This is an explicit collision
 correction, checked against the full union, with the existing64-step failure

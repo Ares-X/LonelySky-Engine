@@ -205,7 +205,7 @@ export function loadedMacros(sectorIndex, seed = 'lonelysky', { descriptorProvid
  * The budget covers legacy sampling/assembly, not catalogue or haze creation,
  * renderer compilation or GPU upload. Default update remains synchronous.
  */
-export function createCosmos({ seed = 'lonelysky', descriptorProvider = describeMacro, gridCells = MACRO_CELLS, structures = false, catalogue = null, incremental = false, preparationBudgetMs = 2, galacticMediumOptions, stellarPopulation = null } = {}) {
+export function createCosmos({ seed = 'lonelysky', descriptorProvider = describeMacro, gridCells = MACRO_CELLS, structures = false, catalogue = null, incremental = false, preparationBudgetMs = 2, galacticMediumOptions, stellarPopulation = null, coreRadiometry = null } = {}) {
   if (!Number.isInteger(gridCells) || gridCells <= 0 || 32768 % gridCells !== 0 || typeof descriptorProvider !== 'function') throw new TypeError('Invalid cosmos grid or descriptor provider');
   if (stellarPopulation !== null && typeof stellarPopulation !== 'function') throw new TypeError('Invalid stellar population provider');
   if (typeof incremental !== 'boolean' || !Number.isFinite(preparationBudgetMs) || preparationBudgetMs <= 0) throw new TypeError('Invalid cosmos preparation options');
@@ -216,12 +216,15 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
   const capacity = catalogue?.capacity ?? COSMIC_MAX_STRUCTURES;
   if (!Number.isInteger(capacity) || capacity <= 0 || capacity % 4 !== 0) throw new RangeError('Cosmos catalogue capacity must be a positive multiple of four');
   const supportFade = structures && (catalogue?.supportFade ?? canonical);
+  if(coreRadiometry !== null && (typeof coreRadiometry !== 'function' || !supportFade)) throw new TypeError('Core radiometry requires a provider and descriptor support indices');
+  const radiometryMatrix=coreRadiometry?new THREE.Matrix4():null,radiometryShape=coreRadiometry?new THREE.Matrix3():null,radiometryCamera=coreRadiometry?new THREE.Vector3():null;
+  let radiometryIndex=-1,radiometryConfig=null;
   let supportVisibility = supportFade ? new Float32Array(capacity) : null;
   const fadeStart = structures ? COSMIC_VIEW_FADE_START : COSMOS_FADE_START, viewFar = structures ? COSMIC_VIEW_FAR : COSMOS_VIEW_FAR;
   const group = new THREE.Group(); group.name = 'macrocosmos';
   const geometry = new THREE.BufferGeometry();
   const material = new THREE.ShaderMaterial({
-    defines: { FADE_START: `${fadeStart}.`, FADE_FAR: `${viewFar}.`, ...(structures ? { COSMIC_STRUCTURES: 1 } : {}), ...(supportFade ? { COSMIC_SUPPORT_FADE: 1 } : {}) },
+    defines: { FADE_START: `${fadeStart}.`, FADE_FAR: `${viewFar}.`, ...(structures ? { COSMIC_STRUCTURES: 1 } : {}), ...(supportFade ? { COSMIC_SUPPORT_FADE: 1 } : {}), ...(coreRadiometry ? { CORE_RADIOMETRY: 1 } : {}) },
     uniforms: { cameraLocal: { value: new THREE.Vector3() }, pixelHeight: { value: 1 }, brightness: { value: 1 }, sampleWeight: { value: 1 }, minimumPointSize: { value: 4 } },
     vertexShader: /* glsl */`
       ${COSMIC_DEPTH_GLSL}
@@ -230,6 +233,10 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
       #ifdef COSMIC_SUPPORT_FADE
         attribute float descriptorIndex;
         uniform vec4 structureWeights[${capacity / 4}];
+      #endif
+      #ifdef CORE_RADIOMETRY
+        uniform float coreIndex;uniform vec3 coreCenter;uniform mat3 coreInverseShape;
+        uniform float coreRadius;uniform float coreLOD;uniform float coreMaxExtraGain;
       #endif
       varying vec3 tint;varying float alpha;varying float rasterWeight;
       void main(){
@@ -257,6 +264,17 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
         // integrated light rather than letting small stars brighten as they grow.
         gl_PointSize=max(apparentSize,minimumPointSize);
         rasterWeight=pow(apparentSize/gl_PointSize,2.);
+        #ifdef CORE_RADIOMETRY
+          if(descriptorIndex==coreIndex && coreLOD>0.){
+            vec3 corePoint=coreInverseShape*(position-coreCenter);
+            if(length(corePoint)<coreRadius){
+              float rawPixels=angularSize*.45;
+              float extra=max(0.,rawPixels*rawPixels/(apparentSize*apparentSize)-1.);
+              float boundedExtra=extra/(1.+extra/coreMaxExtraGain);
+              tint*=1.+coreLOD*boundedExtra;
+            }
+          }
+        #endif
       }
     `,
     fragmentShader: /* glsl */`
@@ -272,6 +290,7 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true,
   });
   if (supportFade) material.uniforms.structureWeights = { value: supportVisibility };
+  if(coreRadiometry) Object.assign(material.uniforms,{coreIndex:{value:-1},coreCenter:{value:new THREE.Vector3()},coreInverseShape:{value:radiometryShape},coreRadius:{value:1},coreLOD:{value:0},coreMaxExtraGain:{value:1}});
   const points = new THREE.Points(geometry, material); points.frustumCulled = false; group.add(points);
   const haze = createGalaxyHaze({ seed, structures, supportVisibility, galacticMediumOptions }); group.add(haze);
   // Only these producers guarantee that an ID has the same sampling inputs
@@ -337,7 +356,13 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     let commonCount = 0;
     for (const descriptor of next) if (!descriptor.medium) commonCount++;
     const cacheBatch = cacheSamples && commonCount * count * 7 * Float32Array.BYTES_PER_ELEMENT <= SAMPLE_CACHE_BYTE_LIMIT;
-    const job = { macro, count, quality, descriptors: next, samples: new Array(next.length).fill(null),
+    let selectedIndex=-1,selectedConfig=null;
+    if(coreRadiometry) for(let i=0;i<next.length;i++){
+      const config=coreRadiometry(next[i]);if(config===null)continue;
+      if(selectedIndex!==-1 || next[i].medium || !Number.isFinite(config.maximumExtraGain) || config.maximumExtraGain<=0 || !Number.isFinite(config.coreRadius) || config.coreRadius<=0 || config.coreRadius>=1 || !Array.isArray(config.axes) || config.axes.length!==3 || !config.axes.every(v=>Number.isFinite(v)&&v>0)) throw new TypeError('Core radiometry requires one finite ellipsoidal point population');
+      selectedIndex=i;selectedConfig=config;
+    }
+    const job = { radiometryIndex:selectedIndex,radiometryConfig:selectedConfig,macro, count, quality, descriptors: next, samples: new Array(next.length).fill(null),
       cell, cellKey: cellKey(cell), centers: null, cacheBatch, generation: ++sampleGeneration, explicit: true,
       stage: 'samples', sampleIndex: 0, sampler: null, commonPointCount: commonCount * count,
       sampleBytes: 0, geometryBytes: 0, attributes: null, descriptorIndex: 0, pointIndex: 0, pointOffset: 0,
@@ -472,6 +497,19 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     for (const name in job.attributes) geometry.setAttribute(name, job.attributes[name]);
     geometry.setDrawRange(0, job.commonPointCount);
     descriptors = job.descriptors; samples = job.samples; centers = job.centers;
+    radiometryIndex=job.radiometryIndex;radiometryConfig=job.radiometryConfig;
+    if(coreRadiometry){
+      material.uniforms.coreIndex.value=radiometryIndex;
+      if(radiometryIndex>=0){
+        const descriptor=descriptors[radiometryIndex],axes=radiometryConfig.axes;
+        radiometryMatrix.makeRotationFromEuler(new THREE.Euler(...descriptor.orientation));
+        radiometryShape.setFromMatrix4(radiometryMatrix).transpose();
+        const e=radiometryShape.elements;
+        for(let col=0;col<3;col++)for(let row=0;row<3;row++)e[col*3+row]/=axes[row];
+        material.uniforms.coreRadius.value=descriptor.radius*radiometryConfig.coreRadius;
+        material.uniforms.coreMaxExtraGain.value=radiometryConfig.maximumExtraGain;
+      }
+    }
     lastMacro = job.macro; lastCount = job.count; lastQuality = job.quality; lastCell = job.cellKey;
     stats.activeSampleBytes = job.sampleBytes; stats.activeGeometryBytes = job.geometryBytes;
     stats.pendingSampleBytes = stats.pendingGeometryBytes = 0; stats.preparationStage = 'idle';
@@ -560,6 +598,12 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
         const supportRadius = descriptors[i].radius * (descriptors[i].medium?.supportRadius ?? 1);
         supportVisibility[i] = 1 - smoothstep(COSMIC_VIEW_FADE_START, COSMIC_VIEW_FAR, Math.max(0, distance - supportRadius));
       }
+    }
+    if(coreRadiometry && radiometryIndex>=0){
+      const u=material.uniforms;u.coreCenter.value.fromArray(centers[radiometryIndex]);
+      radiometryCamera.fromArray(cameraPosition).sub(u.coreCenter.value).applyMatrix3(radiometryShape);
+      const metric=radiometryCamera.length()/u.coreRadius.value;
+      u.coreLOD.value=1-smoothstep(1,4,metric);
     }
     material.uniforms.cameraLocal.value.fromArray(cameraPosition);
     material.uniforms.pixelHeight.value = Math.max(1, viewportHeight * pixelRatio);
