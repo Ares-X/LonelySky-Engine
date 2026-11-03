@@ -478,3 +478,31 @@ star catalogue, fluid evolution or N-body physics. Grid quadrature, trilinear
 reconstruction, half-float upload and radiative-transfer integration each have
 finite approximation error. A matching total luminosity does not imply equal
 local density, equal finite star realizations or equal received image flux.
+
+### Local solid outcrops (unreleased candidate)
+
+`src/natural-ring.js` provides a seeded, static annular field with finite
+micrograin support; `src/rocky-surface.js` provides attached spherical outcrops.
+These are artistic scene-unit geometry, not orbital, geological or N-body
+solvers. Callers can supply a prepared closed fine-mesh catalogue. Game assets,
+URLs, image decoding and publisher licences remain application responsibilities.
+The optional Three adapters borrow that catalogue and own their instance
+buffers/material wrappers; the catalogue must outlive the field and renderer.
+
+Both fields expose complete bounds queries with caller-owned reusable
+workspaces. Exceeding the declared cell/result budget throws `SolidQueryFailure`;
+no truncated list is valid. Copy public snapshots at the call boundary when
+they must outlive workspace reuse. Instance destruction releases owned GPU
+resources, never borrowed images or source meshes. The application must also
+dispose each field and its asset owner after all consumers retire.
+
+CPU terrain meshes now support 8192 vertices and 16384 faces. The existing
+GPU habitat transport remains separately limited to 2048 vertices, 4096 faces
+and 2048 nodes per patch. This does not enable global fine terrain. Point-ray
+CCD retains finite face provenance at shared edges; positive-radius contacts
+keep their existing distance/normal calculation.
+
+The optional rocky contact-shadow owner uses one 2048-square depth/R8 target
+(20 MiB), an 8-unit texel and a bounded coverage region. It does not provide
+global terrain shadows. Repeated disposal is idempotent, and render-target,
+viewport and scissor state are restored after offscreen draws and failures.

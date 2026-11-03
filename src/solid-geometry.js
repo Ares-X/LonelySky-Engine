@@ -5,6 +5,9 @@
  */
 import {createMeshTerrainWorkspace,meshTerrainDistance,visitMeshTerrainSweepRoots} from './mesh-terrain.js';
 import {createRingSurfaceWorkspace,ringSurfaceDistance,visitRingSurfaceSweep} from './ring-surface-lattice.js';
+export class SolidQueryFailure extends RangeError {
+  constructor(code,message){super(message);this.name='SolidQueryFailure';this.code=code;}
+}
 const capFeatures = {
   inner: ['inner-bottom', 'inner-top'], outer: ['outer-bottom', 'outer-top'],
   'gap-minus': ['gap-minus-bottom', 'gap-minus-top'], 'gap-plus': ['gap-plus-bottom', 'gap-plus-top'],
@@ -102,6 +105,7 @@ export function createSolidWorkspace() {
     terrain:createMeshTerrainWorkspace(),
     distance: makeDistance(), partDistance: makeDistance(), roots: Array.from({ length: 5 }, () => new Float64Array(16)), rootCounts: new Uint8Array(5),
     coefficients: Array.from({ length: 5 }, () => new Float64Array(5)), candidates: new Float64Array(1024), candidateCount: 0, evaluations: 0, maxIterations: 32768,
+    pointMode: false, pointMeshes: null, pointFaces: null, terrainGroupIndex: -1, pointNormal: makeDistance(),
     result: { status: 'clear', fraction: 1, safeFraction: 1, normal: [0, 0, 0], feature: '', part: -1 } };
 }
 /** Signed distance to a sphere or minimum signed part distance for a compound.
@@ -145,20 +149,28 @@ export function solidDistance(solid, point, out = makeDistance(), workspace = cr
   }
   worldNormal(solid, out); return out;
 }
-function siftCandidates(values, root, end) {
+function siftCandidates(values, root, end, meshes, faces) {
   while (root * 2 + 1 < end) {
     let child = root * 2 + 1;
     if (child + 1 < end && values[child] < values[child + 1]) child++;
     if (values[root] >= values[child]) return;
-    const value = values[root]; values[root] = values[child]; values[child] = value; root = child;
+    const value = values[root]; values[root] = values[child]; values[child] = value;
+    if (meshes) {
+      const mesh = meshes[root], face = faces[root];meshes[root] = meshes[child];faces[root] = faces[child];meshes[child] = mesh;faces[child] = face;
+    }
+    root = child;
   }
 }
 function sortCandidates(w) {
-  const values = w.candidates, count = w.candidateCount;
+  const values = w.candidates, count = w.candidateCount, meshes = w.pointMode ? w.pointMeshes : null, faces = w.pointFaces;
   // In-place heap sort avoids a native Array.sort temporary backing buffer.
-  for (let root = Math.floor(count / 2) - 1; root >= 0; root--) siftCandidates(values, root, count);
+  for (let root = Math.floor(count / 2) - 1; root >= 0; root--) siftCandidates(values, root, count, meshes, faces);
   for (let end = count - 1; end > 0; end--) {
-    const value = values[0]; values[0] = values[end]; values[end] = value; siftCandidates(values, 0, end);
+    const value = values[0]; values[0] = values[end]; values[end] = value;
+    if (meshes) {
+      const mesh = meshes[0], face = faces[0];meshes[0] = meshes[end];faces[0] = faces[end];meshes[end] = mesh;faces[end] = face;
+    }
+    siftCandidates(values, 0, end, meshes, faces);
   }
 }
 
@@ -203,7 +215,10 @@ function addPolynomial(w, c0, c1, c2, c3 = 0, c4 = 0) {
   c[0] = c0; c[1] = c1; c[2] = c2; c[3] = c3; c[4] = c4;
   polynomialRoots(w, degree);
   const roots = w.roots[degree];
-  for (let i = 0; i < w.rootCounts[degree]; i++) w.candidates[w.candidateCount++] = roots[i];
+  for (let i = 0; i < w.rootCounts[degree]; i++) {
+    const at = w.candidateCount++;w.candidates[at] = roots[i];
+    if (w.pointMode) {w.pointMeshes[at] = -1;w.pointFaces[at] = -1;}
+  }
 }
 function pointRoots(w, x, y, z, dx, dy, dz, radius) {
   addPolynomial(w, x * x + y * y + z * z - radius * radius, 2 * (x * dx + y * dy + z * dz), dx * dx + dy * dy + dz * dz);
@@ -281,10 +296,22 @@ function latticeRoots(part,p,d,radius,w){
   slabRoots(w,part,p,d,radius);
   return true;
 }
-function terrainRoot(t,w){
+function terrainRoot(t,w,faceIndex=-1){
   if(++w.evaluations>w.maxIterations)throw ROOT_LIMIT;
-  w.candidates[w.candidateCount++]=t;
+  const at=w.candidateCount++;w.candidates[at]=t;
+  if(w.pointMode){w.pointMeshes[at]=faceIndex<0?-1:w.terrainGroupIndex;w.pointFaces[at]=faceIndex;}
+
   return true;
+}
+// A point face root has already passed finite triangle membership. Its
+// actual outward plane normal survives even if reconstructing p at that root
+// cancels a sub-ULP closest-point component. Sphere sweeps retain their unique
+// Minkowski edge/vertex normals from solidDistance without this path.
+function pointFaceNormal(solid,mesh,index,out){
+  const face=mesh.faces[index],a=mesh.vertices[face[0]],b=mesh.vertices[face[1]],c=mesh.vertices[face[2]],n=out.normal;
+  const ax=b[0]-a[0],ay=b[1]-a[1],az=b[2]-a[2],bx=c[0]-a[0],by=c[1]-a[1],bz=c[2]-a[2];
+  const nx=ay*bz-az*by,ny=az*bx-ax*bz,nz=ax*by-ay*bx,length=Math.hypot(nx,ny,nz);
+  n[0]=nx/length;n[1]=ny/length;n[2]=nz/length;worldNormal(solid,out);
 }
 /** Exact boundary-feature roots, then Euclidean-distance/entering validation.
  * The quartics are ray/torus intersections at circular slab lips; quadratics
@@ -305,6 +332,11 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
   const hasTerrain=solid.shape.type==='compound'&&solid.shape.terrainGroups?.length>0;
   const capacity=((solid.shape.type==='sphere'?1:solid.shape.parts.length)+(hasLattice?MAX_LATTICE_SWEEP_CELLS:0))*128+(hasTerrain?maxIterations:0)+1;
   if (capacity > w.candidates.length) w.candidates = new Float64Array(capacity);
+  w.pointMode = radius === 0 && hasTerrain;
+  if (w.pointMode) {
+    if (!w.pointMeshes || w.pointMeshes.length < capacity) {w.pointMeshes = new Int32Array(capacity);w.pointFaces = new Int32Array(capacity);}
+    w.pointMeshes[0] = -1;w.pointFaces[0] = -1;
+  }
   localPoint(solid, start, w.start); localPoint(solid, end, w.end);
   const p = w.start, d = w.end;
   d[0] -= p[0]; d[1] -= p[1]; d[2] -= p[2];
@@ -331,7 +363,8 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
       for(const part of solid.shape.parts)if(part.surfaceLattice&&!visitRingSurfaceSweep(part.surfaceLattice,p,d,radius,w.lattice,latticeRoots,w)){
         result.status='failed';result.reason=w.lattice.reason;result.fraction=0;result.safeFraction=0;return result;
       }
-      if(solid.shape.terrainGroups)for(const mesh of solid.shape.terrainGroups){
+      if(solid.shape.terrainGroups)for(let groupIndex=0;groupIndex<solid.shape.terrainGroups.length;groupIndex++){
+        const mesh=solid.shape.terrainGroups[groupIndex];w.terrainGroupIndex=groupIndex;
         if(!terrainBoundsIntersect(mesh,p,d,radius))continue;
         if(!visitMeshTerrainSweepRoots(mesh,p,d,radius,w.terrain,terrainRoot,w)){
           result.status='failed';result.reason=w.terrain.reason;result.fraction=0;result.safeFraction=0;return result;
@@ -360,7 +393,11 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
       if (solidDistance(solid, w.probe, w.distance, w).distance >= radius - tolerance) continue;
     }
     w.probe[0] = start[0] + mx * t; w.probe[1] = start[1] + my * t; w.probe[2] = start[2] + mz * t;
-    const dist = solidDistance(solid, w.probe, w.distance, w), n = dist.normal;
+    const dist = solidDistance(solid, w.probe, w.distance, w);
+    let n = dist.normal;
+    if (w.pointMode && w.pointFaces[i] >= 0) {
+      pointFaceNormal(solid, solid.shape.terrainGroups[w.pointMeshes[i]], w.pointFaces[i], w.pointNormal);n = w.pointNormal.normal;
+    }
     const entering = mx * n[0] + my * n[1] + mz * n[2];
     if (Math.abs(dist.distance - radius) > 1e-6) continue;
     const grazing = 1e-10 * Math.max(1, travel);

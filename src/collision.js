@@ -1,6 +1,6 @@
 import { CELL_SIZE, decodeCell, encodeCell, wrapCell as wrap } from './coordinates.js';
 import { createBodyStateSampler } from './orbits.js';
-import { createSolidWorkspace, solidDistance, sweepSolid } from './solid-geometry.js';
+import { createSolidWorkspace, solidDistance, sweepSolid, SolidQueryFailure } from './solid-geometry.js';
 
 export const COLLISION_CACHE_LIMIT = 128;
 const SKIN = 1e-5;
@@ -110,7 +110,8 @@ function constrainedSurfaces(motion, contacts, scale, surfaceFor) {
 
 /** Continuous point sweeps against static or orbiting sphere envelopes. */
 export function createCollisionWorld({ world, sector = world && (index => world.sector(index)),
-  solidProvider = world?.solidsInBounds && ((index, bounds) => world.solidsInBounds(index, bounds)),
+  solidProvider = world?.collisionSolidsInBounds ? ((index,bounds,workspace)=>world.collisionSolidsInBounds(index,bounds,workspace))
+    : world?.solidsInBounds && ((index, bounds, workspace) => world.solidsInBounds(index, bounds, workspace)),
   bodyProvider = world?.bodiesInBounds && ((index, bounds) => world.bodiesInBounds(index, bounds)),
   shipRadius = 8, solidSweepBudget = 32768 } = {}) {
   if (typeof sector !== 'function') throw new TypeError('A sector sphere provider is required');
@@ -122,6 +123,9 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     macroCache.clear(); neighborhoodIndex = null; sources = [];
   }
   if (!Number.isInteger(solidSweepBudget) || solidSweepBudget < 1) throw new RangeError('solidSweepBudget must be a positive integer');
+  const solidQueryWorkspace=world?.createSolidQueryWorkspace?.();
+  const queryProgress={position:[0,0,0],velocity:[0,0,0],distance:0,timeSeconds:0,verified:false};
+  function rememberQuerySafe(position,velocity,distance,timeSeconds){copyVector(queryProgress.position,position);copyVector(queryProgress.velocity,velocity);queryProgress.distance=distance;queryProgress.timeSeconds=timeSeconds;queryProgress.verified=true;}
   const solidWork = createSolidWorkspace(), solidBounds = { min: [0, 0, 0], max: [0, 0, 0] };
   const solidDistanceOut = { distance: 0, normal: [0, 0, 0], feature: '', part: -1 };
   const solidOptions = { maxIterations: solidSweepBudget }, zeroSurface = [0, 0, 0];
@@ -131,10 +135,10 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       solidBounds.min[axis] = Math.min(start[axis], end[axis]) - shipRadius;
       solidBounds.max[axis] = Math.max(start[axis], end[axis]) + shipRadius;
     }
-    return solidProvider(index, solidBounds);
+    return solidProvider(index, solidBounds, solidQueryWorkspace);
   }
   function solidContact(solid, result) {
-    return { ...solid, type: 'solid', position: [...solid.position], velocity: [0, 0, 0],
+    return { ...solid, type: 'solid', position: [...solid.position], frame:solid.frame?solid.frame.slice():undefined, velocity: [0, 0, 0],
       normal: [...result.normal], feature: result.feature, part: result.part,
       contactKey: `${solid.id}:${result.part}:${result.feature}` };
   }
@@ -142,7 +146,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     if (!contact?.shape) return contact;
     // Shape/frame are trusted provider storage used by the active solver, not
     // mutable data handed to a caller through a contact snapshot.
-    const { shape, frame, ...snapshot } = contact;
+    const { shape, frame, localPosition, localFrame, ...snapshot } = contact;
     return snapshot;
   }
   // Instance-owned synchronous solver scratch; published vectors never alias it.
@@ -497,6 +501,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       }
       let solidHit = null;
       if (solidProvider) {
+        rememberQuerySafe(position,velocity,distance,timeSeconds);
         for (let axis = 0; axis < 3; axis++) solidSweepEnd[axis] = position[axis] + direction[axis] * segmentLength;
         for (const solid of solids(sectorIndex, position, solidSweepEnd)) {
           const sweep = sweepSolid(solid, position, solidSweepEnd, shipRadius, solidOptions, solidWork.result, solidWork);
@@ -560,7 +565,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
   }
   // Caller owns out; its vectors remain stable until that caller writes it again.
   // Contacts/failures are independent event snapshots, not solver workspace.
-  function moveInto(sectorIndex, start, end, initialVelocity, { timeSeconds = 0, deltaTime = 0, timeScale = 1 } = {}, out) {
+  function moveIntoUnchecked(sectorIndex, start, end, initialVelocity, { timeSeconds = 0, deltaTime = 0, timeScale = 1 } = {}, out) {
     if (!vector(end)) throw new TypeError('Collision endpoint must be a finite three-dimensional vector');
     if (!Number.isFinite(timeSeconds) || !Number.isFinite(deltaTime)) throw new TypeError('Collision times must be finite');
     validateTimeScale(timeScale);
@@ -577,6 +582,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
         { code: cause.code, message: cause.message, cause, timeSeconds, failedTimeSeconds: timeSeconds,
           safeAtStart: false, contacts: [] });
     }
+    rememberQuerySafe(safe.position,safe.velocity,0,timeSeconds);
     for (let axis = 0; axis < 3; axis++) remainingMotion[axis] = end[axis] - start[axis];
     if (!deltaTime || timeScale === 0) return moveStatic(sectorIndex, timeSeconds, timeScale, safe, out);
     const reach = length(remainingMotion), view = frame(sectorIndex, safe.position);
@@ -655,6 +661,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
         }
         let solidHit = null, solidUsed = 1;
         if (solidProvider) {
+          rememberQuerySafe(position,velocity,distance,now);
           for (let axis = 0; axis < 3; axis++) solidSweepEnd[axis] = position[axis] + motion[axis];
           for (const solid of solids(sectorIndex, position, solidSweepEnd)) {
             const sweep = sweepSolid(solid, position, solidSweepEnd, shipRadius, solidOptions, solidWork.result, solidWork);
@@ -701,6 +708,17 @@ export function createCollisionWorld({ world, sector = world && (index => world.
         'Moving collision sweep exceeded its event limit', contacts));
     }
     return writeMoveResult(out, position, velocity, publicContact(contact), distance, corrected);
+  }
+  function moveInto(sectorIndex,start,end,initialVelocity,options={},out){
+    queryProgress.verified=false;
+    try{return moveIntoUnchecked(sectorIndex,start,end,initialVelocity,options,out);}
+    catch(cause){
+      if(!(cause instanceof SolidQueryFailure))throw cause;
+      const valid=queryProgress.verified;
+      return writeMoveResult(out,valid?queryProgress.position:start,valid?queryProgress.velocity:initialVelocity,null,valid?queryProgress.distance:0,false,
+        {code:cause.code,message:cause.message,cause,timeSeconds:options.timeSeconds??0,
+          failedTimeSeconds:valid?queryProgress.timeSeconds:options.timeSeconds??0,safeAtStart:valid,contacts:[]});
+    }
   }
   return { move, moveInto, createMoveResult, ensureSafe, setShipRadius,
     bodies(index, timeSeconds = 0, timeScale = 1) {

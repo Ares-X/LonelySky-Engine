@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { buildTerrainMesh, createMeshTerrainWorkspace, meshTerrainDistance, visitMeshTerrainSweepRoots } from '../src/mesh-terrain.js';
+import { TERRAIN_MESH_VERTEX_CAPACITY, buildTerrainMesh, createMeshTerrainWorkspace, meshTerrainDistance, visitMeshTerrainSweepRoots } from '../src/mesh-terrain.js';
 import { createSolidWorkspace, solidDistance, sweepSolid } from '../src/solid-geometry.js';
 import { createCollisionWorld } from '../src/collision.js';
 import { createRingHabitat } from '../src/ring-habitat.js';
@@ -91,7 +91,7 @@ test('construction rejects open, reversed, degenerate and oversized data before 
   const reversed = boxInput();reversed.faces = reversed.faces.map(f => [...f].reverse());assert.throws(() => buildTerrainMesh(reversed), RangeError);
   const degenerate = boxInput();degenerate.faces[0][1] = degenerate.faces[0][0];assert.throws(() => buildTerrainMesh(degenerate), RangeError);
   const invalidBound = boxInput();invalidBound.radius = 1;assert.throws(() => buildTerrainMesh(invalidBound), RangeError);
-  const oversized = boxInput();oversized.vertices = new Array(2049).fill([0, 0, 0]);oversized.normals = new Array(2049).fill([1, 0, 0]);
+  const oversized = boxInput();oversized.vertices = new Array(TERRAIN_MESH_VERTEX_CAPACITY+1).fill([0, 0, 0]);oversized.normals = new Array(TERRAIN_MESH_VERTEX_CAPACITY+1).fill([1, 0, 0]);
   assert.throws(() => buildTerrainMesh(oversized), RangeError);
 });
 
@@ -381,4 +381,121 @@ test('production queries reuse all instance storage and high-level sweep pools a
   const pool = solidWork.candidates, stack = solidWork.terrain.stack;
   for (let i = 0; i < 20; i++) assert.equal(sweep(cube, [-5, 0, 0], [5, 0, 0], 1, undefined, solidWork).status, 'hit');
   assert.equal(solidWork.candidates, pool);assert.equal(solidWork.terrain.stack, stack);
+});
+
+test('large closed torus retains its open hole, analytic axis entries and finite budget failures with reused workspaces', t => {
+  const major = 128, minor = 64, R = 50, r = 10, vertices = [], faces = [], vertexNormals = [];
+  const index = (i, j) => (i % major) * minor + j % minor;
+  for (let i = 0; i < major; i++) for (let j = 0; j < minor; j++) {
+    const theta = 2 * Math.PI * i / major, phi = 2 * Math.PI * j / minor, c = Math.cos(phi), s = Math.sin(phi);
+    vertices.push([(R + r * c) * Math.cos(theta), r * s, (R + r * c) * Math.sin(theta)]);
+    vertexNormals.push([c * Math.cos(theta), s, c * Math.sin(theta)]);
+    // dtheta x dphi points inward for this Y-axis parametrization.
+    const a = index(i, j), b = index(i + 1, j), c0 = index(i + 1, j + 1), d = index(i, j + 1);
+    faces.push([a, c0, b], [a, d, c0]);
+  }
+  const mesh = buildTerrainMesh({center: [0, 0, 0], radius: R + r, vertices, faces, normals: vertexNormals});
+  const solid = asSolid(mesh), w = createSolidWorkspace(), distanceWork = createMeshTerrainWorkspace(), out = output();
+  const stack = distanceWork.stack, terrainStack = w.terrain.stack, closest = distanceWork.closest;
+  // At the hole centre the nearest inner polygon edge is its apothem, not
+  // the smooth torus's radius 40; this tests the actual finite mesh topology.
+  near(sample(mesh, [0, 0, 0], distanceWork, out).distance, (R - r) * Math.cos(Math.PI / major), 1e-8);
+  const axisX = 0;
+  const start = [axisX, 0, -100], end = [axisX, 0, 100];
+  const axisSweep = radius => sweepSolid(solid, start, end, radius, undefined, w.result, w);
+  // On this axis the rounded first shared-edge intersection is z=-60. Its r7 Minkowski
+  // boundary is exactly z=-67, independently of triangle discretization.
+  let hit = axisSweep(7);assert.equal(hit.status, 'hit', hit.reason);near(hit.fraction, (100 - R - r - 7) / 200, 1e-10);
+  near(hit.normal[0], 0, 1e-8);near(hit.normal[1], 0, 1e-8);near(hit.normal[2], -1, 1e-8);
+  const sphereEntry = hit.fraction;
+  const candidates = w.candidates; // Capture after the one-time terrain warmup.
+  hit = axisSweep(0);assert.equal(hit.status, 'hit', hit.reason);near(hit.fraction, (100 - R - r) / 200, 1e-10);
+  // A mesh vertex has four valid adjacent outward face normals, not the
+  // unique smooth-torus normal. The planar cell normal follows from its
+  // angular midpoints; no queried face index is used to construct the oracle.
+  const pointRayEntry = hit.fraction, pointMeshes = w.pointMeshes, pointFaces = w.pointFaces;
+  let bestNormalError = Infinity;
+  for (const thetaSign of [-1, 1]) for (const phiSign of [-1, 1]) {
+    const theta = 3 * Math.PI / 2 + thetaSign * Math.PI / major, phi = phiSign * Math.PI / minor;
+    const n = [Math.cos(phi) * Math.cos(theta), Math.sin(phi) * Math.cos(Math.PI / major), Math.cos(phi) * Math.sin(theta)];
+    const size = Math.hypot(...n);
+    bestNormalError = Math.min(bestNormalError, Math.hypot(...n.map((v, i) => v / size - hit.normal[i])));
+  }
+  assert.ok(bestNormalError < 1e-8, `axis point ray must return an adjacent outward plane normal: ${bestNormalError}`);
+  near(Math.hypot(...hit.normal), 1);
+  const touching = sweepSolid(solid, [0, 0, -67], [0, 0, -50], 7, undefined, w.result, w);
+  assert.equal(touching.status, 'hit', touching.reason);near(touching.fraction, 0);near(touching.normal[2], -1, 1e-8);
+  for (const radius of [0, 7]) {
+    assert.equal(sweepSolid(solid, [0, 0, -20], [0, 0, 20], radius, undefined, w.result, w).status, 'clear', 'the hole remains traversable');
+    assert.equal(sweepSolid(solid, [60 + radius, 0, -100], [60 + radius, 0, 100], radius, undefined, w.result, w).status, 'clear', 'a convex vertex tangent has no entering interval');
+  }
+  // An exact outer polygon edge, offset by r7 along its horizontal normal.
+  // Moving parallel to that edge touches its rounded boundary without entry.
+  const half = Math.PI / major, n = [Math.cos(half), 0, Math.sin(half)], tangent = [-n[2], 0, n[0]], apothem = 60 * Math.cos(half) + 7;
+  const edgeStart = n.map((v, i) => v * apothem - 100 * tangent[i]), edgeEnd = n.map((v, i) => v * apothem + 100 * tangent[i]);
+  assert.equal(sweepSolid(solid, edgeStart, edgeEnd, 7, undefined, w.result, w).status, 'clear', 'finite edge tangent has no entering interval');
+  // Exact rational triangle/ray reference measurements also cover x=0 and
+  // the actual outer vertex x +/-1e-14. Rounding a reconstructed closest
+  // point must not turn an entering shared-edge hit into a tangent normal.
+  const vertexX = vertices[index(major * 3 / 4, 0)][0];
+  for (const x of [0, vertexX - 1e-14, vertexX, vertexX + 1e-14, -1e-12, 1e-12]) for (const y of [-1e-12, 0, 1e-12]) for (const direction of [-1, 1]) {
+    const first = sweepSolid(solid, [x, y, -100 * direction], [x, y, 100 * direction], 0, undefined, w.result, w);
+    assert.equal(first.status, 'hit', first.reason);near(first.fraction, .2, 1e-12);
+    near(Math.hypot(...first.normal), 1);assert.ok(first.normal[2] * direction < -.99, 'contact normal must oppose entry, including both shared-edge sides');
+  }
+  // These separations are many orders above the computed reconstruction
+  // uncertainty; they must remain genuine misses, not conservative contacts.
+  for (const radius of [0, 7]) for (const direction of [-1, 1]) {
+    const miss = sweepSolid(solid, [60 + radius + 1e-8, 0, -100 * direction], [60 + radius + 1e-8, 0, 100 * direction], radius, undefined, w.result, w);
+    assert.equal(miss.status, 'clear', miss.reason);
+  }
+  for (let i = 0; i < 3; i++) {
+    hit = axisSweep(7);assert.equal(hit.status, 'hit', hit.reason);near(hit.fraction, .165, 1e-10);
+    assert.equal(sample(mesh, [0, 0, 0], distanceWork, out), out);assert.equal(w.result, hit);
+  }
+  assert.equal(distanceWork.stack, stack);assert.equal(distanceWork.closest, closest);assert.equal(w.terrain.stack, terrainStack);assert.equal(w.candidates, candidates);assert.equal(w.pointMeshes, pointMeshes);assert.equal(w.pointFaces, pointFaces);
+  const pointLimited = sweepSolid(solid, start, end, 0, {maxIterations: 1}, w.result, w);
+  assert.equal(pointLimited.status, 'failed');assert.equal(pointLimited.reason, 'solid-root-budget');assert.equal(pointLimited.safeFraction, 0);
+  const untouched = {distance: 123, normal: [7, 8, 9]}, tinyDistance = createMeshTerrainWorkspace({maxDistanceNodes: 1});
+  assert.equal(meshTerrainDistance(mesh, 0, 0, 0, untouched, tinyDistance), false);assert.equal(tinyDistance.reason, 'mesh-distance-node-budget');assert.deepEqual(untouched, {distance: 123, normal: [7, 8, 9]});
+  for (const [options, reason] of [[{maxSweepNodes: 1}, 'mesh-sweep-node-budget'], [{maxRootTests: 1}, 'mesh-root-test-budget'], [{maxRoots: 1}, 'mesh-root-budget']]) {
+    const tiny = createMeshTerrainWorkspace(options);
+    assert.equal(visitMeshTerrainSweepRoots(mesh, start, [0, 0, 200], 7, tiny, () => true), false);assert.equal(tiny.reason, reason);
+  }
+  const limited = sweepSolid(solid, start, end, 7, {maxIterations: 1}, w.result, w);
+  assert.equal(limited.status, 'failed');assert.equal(limited.reason, 'solid-root-budget');assert.equal(limited.safeFraction, 0);
+  t.diagnostic(JSON.stringify({vertices: vertices.length, faces: faces.length, nodes: mesh.nodes.length, pointRayEntry, pointRayNormalError: bestNormalError, sphereEntry, warmCandidateBytes: candidates.byteLength}));
+  // CPU geometry and scratch have no external resource/dispose contract.
+});
+
+test('point face provenance leaves resolvable translated rounded-edge sphere contacts independent of face order', () => {
+  for (const [B, radius] of [[1e9, 2.5e-5], [1e6, 2.5e-8]]) for (let rotation = 0; rotation < 12; rotation++) {
+    const input = boxInput();input.vertices = input.vertices.map(v => [v[0] + B, v[1] + B, v[2]]);
+    input.radius = Math.hypot(B + 1, B + 1, 1);input.faces = input.faces.slice(rotation).concat(input.faces.slice(0, rotation));
+    const mesh = buildTerrainMesh(input), solid = asSolid(mesh), w = createSolidWorkspace();
+    const x = B + 1 + radius * .1, separation = x - (B + 1), zSeparation = Math.sqrt(radius * radius - separation * separation);
+    const expected = (1 - zSeparation) / 2;
+    const hit = sweepSolid(solid, [x, B, 2], [x, B, 0], radius, undefined, w.result, w);
+    assert.equal(hit.status, 'hit', `${B}/${rotation}: ${hit.reason}`);near(hit.fraction, expected, 1e-15);
+    near(hit.normal[0], separation / radius, 1e-7);near(hit.normal[1], 0);near(hit.normal[2], zSeparation / radius, 1e-7);
+    assert.equal(w.pointMeshes, null);assert.equal(w.pointFaces, null, 'positive-radius calls do not allocate point provenance');
+    // The infinite z=1 plane is crossed, but its finite face is missed.
+    // No face provenance may be published for that crossing.
+    const point = [B + 1 + radius, B, 2], delta = [0, 0, -2], roots = [], mw = createMeshTerrainWorkspace();
+    assert.equal(visitMeshTerrainSweepRoots(mesh, point, delta, 0, mw, (t, _, face) => { if (face !== undefined) roots.push(face);return true; }), true);
+    assert.equal(roots.length, 0);
+    const miss = sweepSolid(solid, point, [point[0], B, 0], 0, undefined, w.result, w);assert.equal(miss.status, 'clear');
+  }
+});
+
+
+test('point root face ownership survives candidate sorting across reordered terrain groups and world frames', () => {
+  const left = boxInput(), right = boxInput();left.center = [-10, 0, 0];right.center = [10, 0, 0];
+  left.faces = left.faces.slice(10).concat(left.faces.slice(0, 10));
+  const solid = {position: [1e8, -2e8, 3e8], frame: [0, 0, -1, 0, 1, 0, 1, 0, 0], boundsRadius: 12,
+    shape: {type: 'compound', parts: [], terrainGroups: [buildTerrainMesh(right), buildTerrainMesh(left)]}};
+  const world = p => [solid.position[0] - p[2], solid.position[1] + p[1], solid.position[2] + p[0]], w = createSolidWorkspace();
+  const hit = sweepSolid(solid, world([-20, 0, 0]), world([20, 0, 0]), 0, undefined, w.result, w);
+  assert.equal(hit.status, 'hit', hit.reason);near(hit.fraction, 9 / 40, 1e-10);near(hit.normal[0], 0);near(hit.normal[1], 0);near(hit.normal[2], -1);
+  assert.equal(hit.part, 1);
 });

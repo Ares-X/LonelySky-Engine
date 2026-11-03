@@ -3,7 +3,8 @@
  * validates topology once; synchronous queries use caller-owned scratch.
  */
 const EMPTY = Object.freeze({});
-export const TERRAIN_MESH_VERTEX_CAPACITY=2048,TERRAIN_MESH_FACE_CAPACITY=4096,TERRAIN_MESH_NODE_CAPACITY=2048;
+// CPU closed-mesh limits; GPU transports own their independent capacities.
+export const TERRAIN_MESH_VERTEX_CAPACITY=8192,TERRAIN_MESH_FACE_CAPACITY=16384,TERRAIN_MESH_NODE_CAPACITY=8192;
 const MAX_VERTICES=TERRAIN_MESH_VERTEX_CAPACITY,MAX_TRIANGLES=TERRAIN_MESH_FACE_CAPACITY,MAX_NODES=TERRAIN_MESH_NODE_CAPACITY,LEAF_SIZE=4;
 const positive = n => Number.isInteger(n) && n > 0;
 const vector = p => Array.isArray(p) && p.length === 3 && p.every(Number.isFinite);
@@ -87,7 +88,7 @@ export function buildTerrainMesh(mesh) {
   return { ...mesh, nodes, triangleOrder: order, featureMasks: masks };
 }
 
-export function createMeshTerrainWorkspace({ maxDistanceNodes = TERRAIN_MESH_NODE_CAPACITY*2, maxSweepNodes = TERRAIN_MESH_NODE_CAPACITY, maxRoots = 32768, maxRootTests = 32768 } = EMPTY) {
+export function createMeshTerrainWorkspace({ maxDistanceNodes = TERRAIN_MESH_NODE_CAPACITY*2, maxSweepNodes = TERRAIN_MESH_NODE_CAPACITY, maxRoots = 32768, maxRootTests = TERRAIN_MESH_FACE_CAPACITY*5/2+TERRAIN_MESH_VERTEX_CAPACITY } = EMPTY) {
   if (!positive(maxDistanceNodes) || !positive(maxSweepNodes) || !positive(maxRoots) || !positive(maxRootTests)) throw new RangeError('Mesh query budgets must be positive integers');
   return { maxDistanceNodes, maxSweepNodes, maxRoots, maxRootTests, stack: new Int32Array(32), nodeVisits: 0, tests: 0, rootCount: 0,
     status: 'complete', reason: undefined, closest: { squared: Infinity, point: [0, 0, 0], normal: [0, 0, 0], face: -1, feature: '', edgeA: -1, edgeB: -1, vertex: -1 } };
@@ -213,11 +214,28 @@ function segmentEntry(node, x, y, z, dx, dy, dz, radius) {
   return low;
 }
 function rootTest(w) { return ++w.tests <= w.maxRootTests || fail(w, 'mesh-root-test-budget'); }
-function emit(t, w, visitor, context) {
+function emit(t, w, visitor, context, faceIndex = -1) {
   if (t < 0 || t > 1) return true;
   if (++w.rootCount > w.maxRoots) return fail(w, 'mesh-root-budget');
   if (t === 0) t = 0;
-  return visitor(t, context) !== false || fail(w, 'mesh-root-visitor');
+  return (faceIndex < 0 ? visitor(t, context) : visitor(t, context, faceIndex)) !== false || fail(w, 'mesh-root-visitor');
+}
+// Point rays use a dominant-axis shear: shared vertices undergo identical
+// operations and a reversed shared edge negates the same two products. Test
+// all three finite projected edges before interpolating the root; rebuilding
+// a world-space plane hit and then testing barycentrics loses this property.
+function pointTriangleRoot(mesh,index,x,y,z,dx,dy,dz,w,visitor,context){
+  const face=mesh.faces[index],a=mesh.vertices[face[0]],b=mesh.vertices[face[1]],c=mesh.vertices[face[2]];
+  let kz=0;if(Math.abs(dy)>Math.abs(dx))kz=1;if(Math.abs(dz)>(kz===0?Math.abs(dx):Math.abs(dy)))kz=2;
+  const kx=(kz+1)%3,ky=(kx+1)%3,dominant=kz===0?dx:kz===1?dy:dz;
+  const sx=(kx===0?dx:kx===1?dy:dz)/dominant,sy=(ky===0?dx:ky===1?dy:dz)/dominant;
+  const originZ=kz===0?x:kz===1?y:z,originX=kx===0?x:kx===1?y:z,originY=ky===0?x:ky===1?y:z;
+  const az=a[kz]-originZ,bz=b[kz]-originZ,cz=c[kz]-originZ;
+  const ax=a[kx]-originX-sx*az,ay=a[ky]-originY-sy*az,bx=b[kx]-originX-sx*bz,by=b[ky]-originY-sy*bz,cx=c[kx]-originX-sx*cz,cy=c[ky]-originY-sy*cz;
+  const u=cx*by-cy*bx,v=ax*cy-ay*cx,q=bx*ay-by*ax;
+  if((u<0||v<0||q<0)&&(u>0||v>0||q>0))return true;
+  const determinant=u+v+q;if(determinant===0)return true;
+  return emit((u*az+v*bz+q*cz)/(determinant*dominant),w,visitor,context,index);
 }
 function triangleRoots(mesh, index, x, y, z, dx, dy, dz, radius, w, visitor, context) {
   if (!rootTest(w)) return false;
@@ -226,9 +244,11 @@ function triangleRoots(mesh, index, x, y, z, dx, dy, dz, radius, w, visitor, con
   let nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
   const length = Math.hypot(nx, ny, nz);nx /= length;ny /= length;nz /= length;
   const slope = nx * dx + ny * dy + nz * dz;
-  if (slope !== 0) {
+  if (radius === 0) {
+    if (!pointTriangleRoot(mesh,index,x,y,z,dx,dy,dz,w,visitor,context)) return false;
+  } else if (slope !== 0) {
     const signed = nx * (x - a[0]) + ny * (y - a[1]) + nz * (z - a[2]);
-    for (let side = 0; side < (radius === 0 ? 1 : 2); side++) {
+    for (let side = 0; side < 2; side++) {
       const offset = side ? -radius : radius, t = (offset - signed) / slope;
       if (t < 0 || t > 1) continue;
       const px = x + dx * t - nx * offset - a[0], py = y + dy * t - ny * offset - a[1], pz = z + dz * t - nz * offset - a[2];
@@ -268,6 +288,8 @@ function triangleRoots(mesh, index, x, y, z, dx, dy, dz, radius, w, visitor, con
 
 /** Visit only BVH leaves meeting the radius-expanded swept segment. Face
  * planes, finite edge cylinders and vertex spheres supply analytic roots.
+ * Radius-zero finite face roots additionally pass their face index to the
+ * visitor; positive-radius and edge/vertex callbacks keep their old signature.
  * Static feature ownership avoids duplicate edge/vertex roots without a
  * per-query Set or a global vertex scan; an owner triangle's box contains its
  * owned feature. The union solver owns final sign/entering/skin decisions.

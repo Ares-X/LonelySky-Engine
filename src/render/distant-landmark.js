@@ -1,3 +1,4 @@
+import {NATURAL_RING_GLSL} from '../natural-ring.js';
 import {COSMIC_BODY_NOISE_GLSL} from './cosmic-body-noise.js';
 export {COSMIC_BODY_NOISE_GLSL} from './cosmic-body-noise.js';
 import {RING_HABITAT_ECOLOGY} from '../ring-habitat.js';
@@ -115,20 +116,13 @@ bool bodyCast(vec3 origin,vec3 ray,float minimum,out vec3 point,out vec3 normal,
   if(distance<=minimum)return false;
   point=origin+ray*distance;normal=point/uSphereRadius;return true;
 }
+${NATURAL_RING_GLSL}
 float gasRingCast(vec3 origin,vec3 ray,out vec3 point,out float distance){
   point=vec3(0.);distance=1.e25;
-  if(!uRinged||abs(ray.y)<1.e-10)return 0.;
-  distance=-origin.y/ray.y;point=origin+ray*distance;
-  if(distance<=uRayMinimum)return 0.;
-  float r=length(point.xz);
-  // The ray-plane derivative diverges at the horizon. It cannot extend the
-  // finite annulus into a false screen-wide line beyond the physical support.
-  if(r<1.25||r>2.1)return 0.;
-  float aa=clamp(fwidth(r),.000002,.02);
-  float support=smoothstep(1.25-aa,1.25+aa,r)*(1.-smoothstep(2.1-aa,2.1+aa,r));
-  float band=.62+.15*sin(r*330.)*(1.-smoothstep(.3,1.2,fwidth(r*330.)));
-  float gap=(r-1.65)/.025;
-  return support*band*(1.-.8*exp(-gap*gap))*.72;
+  if(!uRinged)return 0.;
+  float lit;float alpha=naturalRingColumn(origin,ray,uRayMinimum,1.e15,false,distance,lit);
+  if(alpha>0.)point=origin+ray*distance;
+  return alpha;
 }
 float plasmaCast(vec3 origin,vec3 ray,out float nearest){
   nearest=1.e25;float opacity=0.;

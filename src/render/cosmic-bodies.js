@@ -1,3 +1,7 @@
+import {createRockyContactShadows,createRockyContactShadowUniforms,ROCKY_CONTACT_SHADOW_GLSL} from './rocky-contact-shadows.js';
+import {createScannedRockySurface} from './rocky-scanned-surface.js';
+import {NATURAL_RING} from '../natural-ring.js';
+import {createNaturalRingDebris} from './natural-ring-debris.js';
 import {createRingHabitatVegetation} from './ring-habitat-vegetation.js';
 import {createRingHabitatGroundcover} from './ring-habitat-groundcover.js';
 import {createRingHabitatShadows} from './ring-habitat-shadows.js';
@@ -48,7 +52,7 @@ const commonFragment = bodyFragmentInputs + /* glsl */`
 out vec4 bodyColor;
 #define gl_FragColor bodyColor
 `;
-const opaqueFragment = commonFragment + COSMIC_BODY_SURFACE_GLSL + /* glsl */`
+const opaqueFragment = commonFragment + `\n#define ROCKY_CONTACT_SHADOW\n` + ROCKY_CONTACT_SHADOW_GLSL + COSMIC_BODY_SURFACE_GLSL + /* glsl */`
 void main(){
   vec3 direction=normalize(worldRay),ray=uBodyFrame*direction,origin=-uBodyFrame*uBodyCenter;
   float minimum=uCameraNear/uBodyRadius/max(-(uViewRotation*direction).z,1.e-8);
@@ -63,15 +67,19 @@ void main(){
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
-const overlayFragment = commonFragment + /* glsl */`
+const overlayFragment = commonFragment + COSMIC_WORLD_SCENE_DEPTH_GLSL + /* glsl */`
+uniform bool uNaturalRingResolved;
 void main(){
   vec3 direction=normalize(worldRay),ray=uBodyFrame*direction,origin=-uBodyFrame*uBodyCenter;
   vec3 point;float distance,alpha;vec3 color;
   if(uBodyKind==2){
-    alpha=gasRingCast(origin,ray,point,distance);
-    float along=dot(-point,uLight);
-    float shadow=along>0.?1.-smoothstep(.97,1.02,length(cross(point,uLight))):0.;
-    color=uTint*(.045+.5*abs(uLight.y))*(1.-shadow*.95);
+    float minimum=uCameraNear/uBodyRadius/max(-(uViewRotation*direction).z,1.e-8);
+    float maximum=sceneWorldPhysicalLimit(direction)/uBodyRadius;
+    vec3 solidPoint,solidNormal;float solidDistance;
+    if(bodyCast(origin,ray,minimum,solidPoint,solidNormal,solidDistance))maximum=min(maximum,solidDistance);
+    float litShare;
+    alpha=naturalRingColumn(origin,ray,minimum,maximum,uNaturalRingResolved,distance,litShare);
+    color=uTint*(.045+.5*abs(uLight.y))*litShare;
   }else{
     alpha=plasmaCast(origin,ray,distance);
     color=mix(vec3(1.,.55,.25),vec3(.35,.6,1.),step(uTint.r,uTint.b))*.7;
@@ -203,7 +211,7 @@ void main(){
 }`;
 
 function supportRadius(body) {
-  if (body.kind === 'gas-giant') return Math.max(body.shape.radius*1.006,body.ringed?body.radius*2.1:0);
+  if (body.kind === 'gas-giant') return Math.max(body.shape.radius*1.006,body.ringed?Math.hypot(body.radius*NATURAL_RING.outer,NATURAL_RING.halfHeight):0);
   if (body.shape.type === 'compound') {
     let support = 0;
     for (const part of body.shape.parts) support = Math.max(support, Math.hypot(part.surfaceLattice?.outerRadius??part.outerRadius, Math.max(Math.abs(part.minY), Math.abs(part.maxY))));
@@ -292,9 +300,11 @@ export function createCosmicBodies(options = {}) {
   // rings retain their complete direct integral, without per-body histories.
   const temporal=createRingHabitatTemporal({geometry,vertexShader,rawFragmentShader:rawHabitatAtmosphereFragment});
   let temporalEntry=null;
+  const rockyShadows=options.rockySurfaceField?createRockyContactShadows():null;
   const entries = [];
   const createEntry = () => {
     const uniforms = cosmicBodyUniforms(materialOptions);
+    Object.assign(uniforms,rockyShadows?rockyShadows.uniforms:createRockyContactShadowUniforms());uniforms.uRockyShadowEnabled={value:0};
     uniforms.uHabitatCloudNoise.value=emptyCloudNoise.texture;
     uniforms.uHabitatCloudNormalizer.value=emptyCloudNoise.normalizer;
     uniforms.uHabitatWeatherMap.value=emptyWeather.texture;
@@ -305,7 +315,7 @@ export function createCosmicBodies(options = {}) {
     uniforms.uCameraNear = { value: .5 };
     uniforms.uPixelAngle = { value: .001 };
     uniforms.uScreenBounds = { value: new THREE.Vector4(-1, -1, 1, 1) };
-    uniforms.uDensity={value:1};
+    uniforms.uDensity={value:1};uniforms.uNaturalRingResolved={value:Boolean(options.naturalRingField)};
     uniforms.uSceneDepth={value:null};uniforms.uHasSceneDepth={value:0};
     uniforms.uDepthResolution={value:new THREE.Vector2(1,1)};
     uniforms.uCameraNearFar={value:new THREE.Vector2(.5,220000)};
@@ -334,6 +344,10 @@ export function createCosmicBodies(options = {}) {
       uniforms.uSceneDepth.value=texture;uniforms.uHasSceneDepth.value=texture?1:0;
       if(texture){uniforms.uDepthResolution.value.set(width,height);uniforms.uCameraNearFar.value.set(viewCamera.near,viewCamera.far);}
     };
+    const ringDepthHook=(texture,width,height,viewCamera)=>{
+      uniforms.uSceneDepth.value=texture;uniforms.uHasSceneDepth.value=texture?1:0;
+      if(texture){uniforms.uDepthResolution.value.set(width,height);uniforms.uCameraNearFar.value.set(viewCamera.near,viewCamera.far);}
+    };
     atmosphere.userData.prepareVolume=(renderer,width,height,viewCamera)=>{
       if(temporalEntry===entry)temporal.prepare(renderer,width,height,viewCamera);
     };
@@ -346,13 +360,19 @@ export function createCosmicBodies(options = {}) {
     opaque.frustumCulled = false; overlay.frustumCulled = false;
     opaque.renderOrder = 2; overlay.renderOrder = 2;
     group.add(opaque, overlay);
-    const entry = { uniforms, opaque, overlay, atmosphere, atmosphereMaterial, vegetation, groundcover, shadows, weather:null,
+    const entry = { uniforms, opaque, overlay, atmosphere, atmosphereMaterial, vegetation, groundcover, ringDepthHook, shadows, weather:null,
       weatherDescriptor:{bodyId:null,bodyRadius:0,groundRadius:0,minY:0,maxY:0,phase:0,climate:0},
       active:false,vegetationFrame:{body:null,camera:null,viewportHeight:1,pixelRatio:1,climate:0} };
     entries.push(entry);
     return entry;
   };
   createEntry();
+  // One bounded near-field GPU owner per view, never per visited macro slot.
+  const debris=options.naturalRingField?createNaturalRingDebris({field:options.naturalRingField}):null;
+  const debrisFrame={body:null,bodies:null,camera:null,sectorIndex:0,viewportHeight:1,pixelRatio:1};
+  if(debris)group.add(debris);
+  const rocky=options.rockySurfaceField?createScannedRockySurface({field:options.rockySurfaceField,shadowUniforms:rockyShadows.uniforms}):null;
+  if(rocky)group.add(rocky);
   let disposed = false;
   const releaseWeather=entry=>{
     if(entry.weather){entry.weather.dispose();entry.weather=null;}
@@ -363,17 +383,18 @@ export function createCosmicBodies(options = {}) {
   // CPU-backed terrain/maps and rebuild only GPU-derived caches on next prepare.
   group.userData.invalidateGpuCaches=()=>{
     if(disposed)return;
-    temporal.clear();temporalEntry=null;
+    temporal.clear();temporalEntry=null;if(rockyShadows)rockyShadows.clear();
     for(const entry of entries){
       entry.atmosphere.material=entry.atmosphereMaterial;
-      entry.shadows.clear();releaseWeather(entry);
+      entry.shadows.clear();entry.uniforms.uRockyShadowEnabled.value=0;releaseWeather(entry);
     }
   };
   const retireEntry=entry=>{
     entry.opaque.visible=false;entry.overlay.visible=false;entry.atmosphere.visible=false;
     entry.atmosphere.material=entry.atmosphereMaterial;
     if(temporalEntry===entry){temporal.clear();temporalEntry=null;}
-    entry.shadows.clear();
+    entry.shadows.clear();entry.uniforms.uRockyShadowEnabled.value=0;
+    delete entry.overlay.userData.setSceneDepth;
     releaseWeather(entry);
     if(!entry.active)return;
     entry.active=false;
@@ -383,7 +404,7 @@ export function createCosmicBodies(options = {}) {
     if(terrain.userData.isHabitatFull){terrain.dispose();entry.uniforms.uHabitatTerrain.value=createEmptyRingHabitatGeometryTexture();}
     entry.uniforms.uHabitatGroupCount.value=0;
   };
-  const updateEntry = (entry, body, camera, viewportHeight, pixelRatio) => {
+  const updateEntry = (entry, body, camera, viewportHeight, pixelRatio, sectorIndex) => {
     const { uniforms, opaque, overlay, atmosphere } = entry;
     const visibility = body.visibility ?? 1;
     if (visibility <= 0) { retireEntry(entry); return; }
@@ -408,6 +429,8 @@ export function createCosmicBodies(options = {}) {
     overlay.visible = visible && (body.kind === 'gas-giant' && body.ringed === true || body.kind === 'stellar-giant' && body.prominences?.length > 0);
     atmosphere.visible=visible&&(body.kind==='gas-giant'||body.kind==='ring'&&body.shape.parts.length>=3);
     if (!visible) return;
+    if(body.kind==='gas-giant'&&body.ringed)entry.overlay.userData.setSceneDepth=entry.ringDepthHook;
+    else delete entry.overlay.userData.setSceneDepth;
     setCosmicBody(uniforms, body);
     const hasHabitat=body.kind==='ring'&&body.shape.parts.length>=3;
     if(hasHabitat){
@@ -429,21 +452,26 @@ export function createCosmicBodies(options = {}) {
     entry.vegetation.userData.update(vegetationFrame);
     entry.groundcover.userData.update(vegetationFrame);
   };
-  group.userData.update = ({ body = null, bodies = null, camera, viewportHeight, pixelRatio = 1 }) => {
+  group.userData.update = ({ body = null, bodies = null, camera, viewportHeight, pixelRatio = 1, sectorIndex = 0 }) => {
     if (disposed) return;
     const count = bodies === null ? Number(body !== null) : bodies.length;
     group.visible = count > 0;
-    if (count === 0) {for(const entry of entries)retireEntry(entry);return;}
+    if (count === 0) {for(const entry of entries)retireEntry(entry);if(debris)debris.userData.clear();if(rocky)rocky.userData.clear();if(rockyShadows)rockyShadows.clear();return;}
     camera.updateWorldMatrix(true, false);
-    for (let i = 0; i < count; i++) updateEntry(entries[i] || createEntry(), bodies === null ? body : bodies[i], camera, viewportHeight, pixelRatio);
+    for (let i = 0; i < count; i++) updateEntry(entries[i] || createEntry(), bodies === null ? body : bodies[i], camera, viewportHeight, pixelRatio, sectorIndex);
     for (let i = count; i < entries.length; i++)retireEntry(entries[i]);
+    if(debris){debrisFrame.body=body;debrisFrame.bodies=bodies;debrisFrame.camera=camera;debrisFrame.sectorIndex=sectorIndex;debrisFrame.viewportHeight=viewportHeight;debrisFrame.pixelRatio=pixelRatio;debris.userData.update(debrisFrame);}
+    if(rocky){debrisFrame.body=body;debrisFrame.bodies=bodies;debrisFrame.camera=camera;debrisFrame.sectorIndex=sectorIndex;debrisFrame.viewportHeight=viewportHeight;debrisFrame.pixelRatio=pixelRatio;rocky.userData.update(debrisFrame);}
   };
   // Render directional vegetation depth before the main pass. A separate
   // prepare phase avoids recursively rendering from an object's draw callback.
   group.userData.prepare=renderer=>{
     if(disposed)return;
+    for(const entry of entries)entry.uniforms.uRockyShadowEnabled.value=0;
+    if(rockyShadows)rockyShadows.prepare(renderer,rocky);
     let selected=null,nearest=Infinity;
     for(const entry of entries){
+      entry.uniforms.uRockyShadowEnabled.value=Number(Boolean(rockyShadows&&rockyShadows.stats.enabled&&entry.active&&entry.vegetationFrame.body?.id===rockyShadows.stats.bodyId));
       entry.atmosphere.material=entry.atmosphereMaterial;
       if(entry.active&&entry.opaque.visible&&entry.vegetation.visible)
         entry.shadows.prepare(renderer,entry.vegetation,entry.vegetationFrame.body.light);
@@ -477,6 +505,8 @@ export function createCosmicBodies(options = {}) {
     }
     return count;
   }});
+  group.userData.rockySurfaceSnapshot=()=>rocky&&rocky.userData.stats.instances>0?[{...rocky.userData.snapshot(),shadow:{...rockyShadows.stats}}]:[];
+  group.userData.naturalRingSnapshot=()=>debris&&debris.userData.stats.instances>0?[debris.userData.snapshot()]:[];
   group.userData.habitatTemporal=temporal.stats;
   Object.defineProperty(group.userData,'weatherCacheBytes',{get(){
     let bytes=0;for(const entry of entries)if(entry.weather)bytes+=entry.weather.stats.bytes;return bytes;
@@ -486,8 +516,10 @@ export function createCosmicBodies(options = {}) {
     disposed = true;
     group.visible = false;
     temporalEntry=null;temporal.dispose();
+    if(rockyShadows)rockyShadows.dispose();
     geometry.dispose();
     for (const entry of entries) { entry.shadows.dispose();if(entry.weather)entry.weather.dispose();entry.opaque.material.dispose(); entry.overlay.material.dispose(); entry.atmosphereMaterial.dispose();entry.vegetation.userData.dispose();entry.groundcover.userData.dispose();entry.vegetationFrame.body=null;entry.uniforms.uRingLattices.value.dispose();entry.uniforms.uHabitatTerrain.value.dispose();entry.uniforms.uSceneDepth.value=null;entry.uniforms.uHabitatCloudNoise.value=null;entry.uniforms.uHabitatWeatherMap.value=null;entry.opaque.clear(); }
+    if(debris)debris.userData.dispose();if(rocky)rocky.userData.dispose();debrisFrame.body=null;debrisFrame.bodies=null;
     if(cloudNoise){cloudNoise.release();cloudNoise=null;}emptyCloudNoise.release();emptyWeather.release();
     entries.length = 0;
     group.clear();

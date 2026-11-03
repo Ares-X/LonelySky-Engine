@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import {buildTerrainMesh,TERRAIN_MESH_VERTEX_CAPACITY,TERRAIN_MESH_FACE_CAPACITY,TERRAIN_MESH_NODE_CAPACITY} from '../../src/mesh-terrain.js';
+import {buildTerrainMesh} from '../../src/mesh-terrain.js';
 import {createRingHabitat} from '../../src/ring-habitat.js';
 import {cosmicRingParts} from '../../src/cosmic-bodies.js';
-import { RING_HABITAT_GEOMETRY_GLSL as GLSL, createRingHabitatGeometryTexture, createEmptyRingHabitatGeometryTexture, setRingHabitatGeometry } from '../../src/render/ring-habitat-geometry.js';
+import { HABITAT_MESH_VERTEX_CAPACITY as TERRAIN_MESH_VERTEX_CAPACITY,HABITAT_MESH_FACE_CAPACITY as TERRAIN_MESH_FACE_CAPACITY,HABITAT_MESH_NODE_CAPACITY as TERRAIN_MESH_NODE_CAPACITY, RING_HABITAT_GEOMETRY_GLSL as GLSL, createRingHabitatGeometryTexture, createEmptyRingHabitatGeometryTexture, setRingHabitatGeometry } from '../../src/render/ring-habitat-geometry.js';
 
 // Independent expected transport offsets, including the final padded row.
 const f = Math.fround, VERTEX_BASE = 128, FACE_BASE = 131200, NODE_BASE = 262272, TEXELS = 393728, USED_TEXELS = 393344;

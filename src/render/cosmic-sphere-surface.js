@@ -157,12 +157,33 @@ vec3 sphereSurface(vec3 point,vec3 normal,vec3 ray,float distance){
     if(uRinged){vec3 hit;float t;shadow=gasRingCast(point+normal*.000001,uLight,hit,t);}
     return albedo*(.009+pow(max(ndl,0.),1.12)*1.18)*(1.-shadow*.8)+uTint*pow(1.-facing,5.)*max(ndl,0.)*.018;
   }
-  vec4 surfaceRock=ringRockRidge(world+seed*13.,130.,footprint);
+  // Resolved regolith material, not displaced terrain. The previous strong
+  // 130 L ridged normal made the entire sphere resemble embossed rubber.
+  // Shallow grains and optional scanned cracks stay subordinate to real rocks.
+  vec4 surfaceRock=ringWorldField(world+seed*13.,130.,footprint,false);
   vec4 surfaceGrain=ringWorldField(world+seed,1.2,footprint,false);
-  vec3 gradient=surfaceRock.yzw*11.+surfaceGrain.yzw*.025;
+  vec3 gradient=surfaceRock.yzw*.7+surfaceGrain.yzw*.008;
   vec3 materialNormal=normalize(normal-(gradient-normal*dot(normal,gradient)));
   float relief=filteredBodyNoise(normal*19.+seed,pixel*19.)*.7+filteredBodyNoise(normal*83.+seed,pixel*83.)*.3;
   vec3 albedo=uTint*(.17+relief*.12+broad*.04);
-  return albedo*(.018+max(dot(materialNormal,uLight),0.)*.7)+uTint*pow(1.-facing,7.)*smoothstep(-.1,.25,ndl)*.035;
+  albedo*=1.+(surfaceRock.x-.5)*.24;
+  vec3 scanOffset=ray*(distance*uBodyRadius);
+  vec3 scanDx=dFdx(scanOffset),scanDy=dFdy(scanOffset);
+  if(uHasHabitatMaterials){
+    float detail=1.-smoothstep(.08,.4,footprint/uHabitatMaterialTileSize.x);
+    if(detail>0.){
+      vec3 scanColor,scanNormal;
+      habitatScan(uHabitatRockColor,uHabitatRockNormal,scanOffset,materialNormal,
+        scanDx,scanDy,uHabitatMaterialTileSize.x,uHabitatRockPhase,
+        footprint,scanColor,scanNormal);
+      albedo*=mix(vec3(1.),scanColor/uHabitatRockColorMean,detail*.65);
+      materialNormal=normalize(mix(materialNormal,scanNormal,detail*.65));
+    }
+  }
+  float contactVisibility=1.;
+  #ifdef ROCKY_CONTACT_SHADOW
+    contactVisibility=rockyContactVisibility(world);
+  #endif
+  return albedo*(.018+max(dot(materialNormal,uLight),0.)*.7*contactVisibility)+uTint*pow(1.-facing,7.)*smoothstep(-.1,.25,ndl)*.035;
 }
 `;
