@@ -210,6 +210,20 @@ positions, colors, sizes and quality prefixes while removing repeated conversion
 work and short-lived arrays. Cold batches are still synchronous; this change
 does not establish a browser frame-time budget or remove first-visit stalls.
 
+`createCosmos({stellarPopulation})` may receive a creation-time provider for legacy
+elliptical tracers. It returns `null` or a caller-owned immutable population with
+4096 RGB Float32 colours, `coreRadius` and `cumulativeExponent`. The same full
+population supplies exact quality prefixes; instances own separate sample caches.
+The caller owns observational data, calibration, credits and light normalization.
+For the existing radius power law1.7, exponent1/1.7 gives the finite-density
+continuation used by the current consumer; arbitrary parameters are not a claim
+of a physical cluster model. The provider is fixed for an instance's lifetime.
+
+Solid overlap recovery bisects the initial escape axis with a currently selected
+solid normal to avoid grazing later surfaces. This is an explicit collision
+correction, checked against the full union, with the existing64-step failure
+limit. It does not guarantee that every overlapping configuration can escape.
+
 `createCosmos({incremental: true, preparationBudgetMs: 2})` optionally prepares
 one complete particle batch in CPU work slices before publishing it at an
 actual matching `group.userData.update(frame)` boundary. The default update

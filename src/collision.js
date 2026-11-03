@@ -150,6 +150,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     return snapshot;
   }
   // Instance-owned synchronous solver scratch; published vectors never alias it.
+  const solidRecoveryDirection = [0, 0, 0];
   const recoveryLocal = [0, 0, 0], travelVelocity = [0, 0, 0], remainingMotion = [0, 0, 0];
   const stepMotion = [0, 0, 0], traveledMotion = [0, 0, 0], moveLocal = [0, 0, 0];
   const movingContacts = [], staticNormals = [], staticDirection = [0, 0, 0];
@@ -405,11 +406,12 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       .map((n, i) => n + finalBody.velocity[i]), contactFor(finalBody, normal, finalOffset), 0, true);
   }
 
-  // Retain one escape ray and advance only while the current point overlaps
-  // the actual union. Sphere exits are analytic; solid signed depths provide a
-  // lower bound on the distance to an exit along that ray. The final pose is
-  // checked against both providers, without substituting bounding spheres for
-  // actual ring holes or gaps.
+  // Recovery is an explicit overlap correction, not free-flight integration.
+  // Bisect a selected solid's current surface normal and the initial escape
+  // axis: this avoids grazing a later surface without reversing progress along
+  // the axis. Opposite normals have no bisector, so retain the escape axis.
+  // Sphere exits stay analytic. Both providers verify the final pose; holes
+  // and gaps keep their actual geometry.
   function recover(sectorIndex, initialPosition, initialVelocity, timeSeconds = 0, marginSpan = 0, timeScale = 1, out = createMoveResult()) {
     if (!solidProvider) return recoverSpheres(sectorIndex, initialPosition, initialVelocity, timeSeconds, marginSpan, timeScale, out);
     if (!vector(initialPosition) || !vector(initialVelocity)) throw new TypeError('Collision position and velocity must be finite three-dimensional vectors');
@@ -439,6 +441,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     for (let step = 0; step < MAX_RECOVERY_STEPS; step++) {
       const view = nearby(sectorIndex, position, timeSeconds, marginSpan, timeScale), local = subtract(position, view.offset);
       let advance = 0;
+      copyVector(solidRecoveryDirection, direction);
       for (const body of view.bodies) {
         const relative = subtract(local, body.position), distance = length(relative);
         if (body.clearance - distance <= EPSILON) continue;
@@ -454,6 +457,11 @@ export function createCollisionWorld({ world, sector = world && (index => world.
         const sample = solidDistance(solid, position, solidDistanceOut, solidWork), penetration = shipRadius - sample.distance;
         if (penetration > EPSILON && penetration + SKIN > advance) {
           advance = penetration + SKIN; contact = solidContact(solid, sample);
+          for (let axis = 0; axis < 3; axis++) solidRecoveryDirection[axis] = direction[axis] + sample.normal[axis];
+          const magnitude = length(solidRecoveryDirection);
+          if (magnitude > EPSILON) {
+            for (let axis = 0; axis < 3; axis++) solidRecoveryDirection[axis] /= magnitude;
+          } else copyVector(solidRecoveryDirection, direction);
         }
       }
       if (advance === 0) {
@@ -461,7 +469,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
         if (contact.shape) contact = solidContact(contact, solidDistance(contact, position, solidDistanceOut, solidWork));
         return writeMoveResult(out, position, removeInward(subtract(velocity, contact.velocity), contact.normal).map((n, i) => n + contact.velocity[i]), contact, 0, true);
       }
-      for (let axis = 0; axis < 3; axis++) position[axis] += direction[axis] * advance;
+      for (let axis = 0; axis < 3; axis++) position[axis] += solidRecoveryDirection[axis] * advance;
       if (!position.every(Number.isFinite)) throw new RecoveryFailure('Solid recovery pose is not representable', 'solid-recovery-nonrepresentable');
     }
     throw new RecoveryFailure('No clear solid union recovery pose within the scan limit', 'solid-recovery-scan-limit');

@@ -55,9 +55,10 @@ export function describeMacro(coordinate, seed = 'lonelysky') {
 }
 
 /** Local 3D positions; every quality level is an exact prefix of the same stream. */
-export function sampleGalaxy(descriptor, count = PARTICLES_PER_GALAXY) {
+export function sampleGalaxy(descriptor, count = PARTICLES_PER_GALAXY, stellarPopulation = null) {
   if (!Number.isInteger(count) || count < 0 || count > PARTICLES_PER_GALAXY) throw new RangeError('Invalid galaxy sample count');
   if(descriptor.medium){
+    if(stellarPopulation) throw new TypeError('A galactic medium owns its stellar population');
     const sample=sampleGalacticStars(descriptor.medium,descriptor.seed,count),sizes=new Float32Array(count);
     const rotation=new THREE.Euler(...descriptor.orientation),point=new THREE.Vector3();
     for(let i=0;i<count;i++){
@@ -66,15 +67,26 @@ export function sampleGalaxy(descriptor, count = PARTICLES_PER_GALAXY) {
     }
     return {...sample,sizes};
   }
-  const sampler = createLegacyGalaxySampler(descriptor, count);
+  const sampler = createLegacyGalaxySampler(descriptor, count, stellarPopulation);
   sampler.step(Math.max(1, count));
   return sampler.result;
 }
 
 /** A resumable legacy stream. Partial buffers stay private until complete. */
-export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALAXY) {
+export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALAXY, stellarPopulation = null) {
   if (!Number.isInteger(count) || count < 0 || count > PARTICLES_PER_GALAXY) throw new RangeError('Invalid galaxy sample count');
   if (descriptor.medium) throw new TypeError('Galactic media own their separate stellar sampler');
+  // Optional caller-owned immutable population, validated at sampler creation.
+  // Full-stream colors preserve exact quality prefixes and chunked preparation.
+  if(stellarPopulation){
+    const {colors, coreRadius, cumulativeExponent} = stellarPopulation;
+    if(descriptor.morphology !== 'elliptical' || !(colors instanceof Float32Array) || colors.length !== PARTICLES_PER_GALAXY * 3 || !Number.isFinite(coreRadius) || coreRadius <= 0 || coreRadius >= .95 || !Number.isFinite(cumulativeExponent) || cumulativeExponent <= 0 || cumulativeExponent >= 3) throw new TypeError('Invalid stellar population');
+    for(let i=0;i<colors.length;i++) if(!Number.isFinite(colors[i]) || colors[i] < 0) throw new TypeError('Invalid stellar population color');
+  }
+  const populationColors = stellarPopulation?.colors;
+  const coreRadius = stellarPopulation?.coreRadius ?? 0;
+  const exponent = stellarPopulation?.cumulativeExponent ?? 0;
+  const coreCubic = (5 - exponent) / 2, coreQuintic = (3 - exponent) / 2;
   const openClusterV3 = descriptor.revision === 3 && descriptor.kind === 'cluster' && descriptor.family === 'open' && descriptor.morphology === 'irregular';
   const random = randomFromSeed(`${descriptor.seed}:particles-v1`);
   const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3), sizes = new Float32Array(count);
@@ -105,7 +117,19 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
         y = (knot - 1) * .12 + gaussian() * descriptor.thickness * (openClusterV3 ? 1 / 3 : 1);
         young = random() < .1;
       } else {
-        const radius = Math.pow(random(), 1.7) * .95, vertical = random() * 2 - 1;
+        let radius = Math.pow(random(), 1.7) * .95;
+        const vertical = random() * 2 - 1;
+        if(populationColors && radius < coreRadius){
+          // Finite density matched to the original cumulative count and density
+          // at the core boundary. Bounded, creation-time scalar inversion only.
+          const mass = Math.pow(radius / coreRadius, exponent);
+          let lower = 0, upper = 1;
+          for(let iteration=0;iteration<24;iteration++){
+            const t=(lower+upper)/2, square=t*t;
+            if(t*square*(coreCubic-coreQuintic*square)<mass) lower=t; else upper=t;
+          }
+          radius=coreRadius*(lower+upper)/2;
+        }
         const planar = Math.sqrt(1 - vertical * vertical);
         x = Math.cos(angle) * planar * radius; z = Math.sin(angle) * planar * radius * .8;
         y = vertical * radius * (descriptor.morphology === 'spiral' ? .52 : descriptor.thickness);
@@ -137,6 +161,11 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
           colors[i * 3] *= .12; colors[i * 3 + 1] *= .12; colors[i * 3 + 2] *= .12;
           sizes[i] *= .22;
         } else if (descriptor.kind === 'cluster') sizes[i] *= .6;
+      }
+      if(populationColors){
+        colors[i*3]=populationColors[i*3];
+        colors[i*3+1]=populationColors[i*3+1];
+        colors[i*3+2]=populationColors[i*3+2];
       }
     }
     cursor = end;
@@ -176,8 +205,9 @@ export function loadedMacros(sectorIndex, seed = 'lonelysky', { descriptorProvid
  * The budget covers legacy sampling/assembly, not catalogue or haze creation,
  * renderer compilation or GPU upload. Default update remains synchronous.
  */
-export function createCosmos({ seed = 'lonelysky', descriptorProvider = describeMacro, gridCells = MACRO_CELLS, structures = false, catalogue = null, incremental = false, preparationBudgetMs = 2, galacticMediumOptions } = {}) {
+export function createCosmos({ seed = 'lonelysky', descriptorProvider = describeMacro, gridCells = MACRO_CELLS, structures = false, catalogue = null, incremental = false, preparationBudgetMs = 2, galacticMediumOptions, stellarPopulation = null } = {}) {
   if (!Number.isInteger(gridCells) || gridCells <= 0 || 32768 % gridCells !== 0 || typeof descriptorProvider !== 'function') throw new TypeError('Invalid cosmos grid or descriptor provider');
+  if (stellarPopulation !== null && typeof stellarPopulation !== 'function') throw new TypeError('Invalid stellar population provider');
   if (typeof incremental !== 'boolean' || !Number.isFinite(preparationBudgetMs) || preparationBudgetMs <= 0) throw new TypeError('Invalid cosmos preparation options');
   const catalogueOptions = { descriptorProvider, gridCells };
   // Wrapped immutable catalogues declare their actual resource/visibility
@@ -360,7 +390,7 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
         }
         if (job.sampleIndex === job.descriptors.length) { job.stage = 'attributes'; continue; }
         if (!job.sampler) {
-          job.sampler = createLegacyGalaxySampler(job.descriptors[job.sampleIndex], job.count);
+          job.sampler = createLegacyGalaxySampler(job.descriptors[job.sampleIndex], job.count, stellarPopulation ? stellarPopulation(job.descriptors[job.sampleIndex]) : null);
           job.sampleBytes += job.count * 7 * Float32Array.BYTES_PER_ELEMENT;
         }
         if (job.sampler.step(64)) {
