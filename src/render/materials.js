@@ -373,7 +373,12 @@ export function ringMaterial(color,seed,{texture=null,procedural=false,planetRad
           float angle=atan(localPoint.y,localPoint.x);
           float wisps=sin((angle-ringRotation.x)*13.+v*64.+ringPattern(seed,7.)*6.2831853)
                      *sin((angle-ringRotation.y)*17.-v*109.);
-          color*=1.+.15*wisps*(1.-smoothstep(.004,.026,pixel));
+          // A dense ice-rich belt grades into darker contaminated material.
+          float iceBelt=1.-smoothstep(.08,.48,abs(v-(.36+.20*ringPattern(seed,7.))));
+          float ice=smoothstep(.10,.64,alpha)*iceBelt;
+          vec3 dustColor=mix(tint,vec3(.38,.25,.17),.65);
+          color=mix(dustColor,vec3(.92,.95,.98),ice)*(1.+.15*wisps*(1.-smoothstep(.004,.026,pixel)));
+          vec3 toObserver=safeDirection(cameraPosition-worldPoint);
         #else
           float alpha=ringDensity(r,seed,fwidth(r));
           color*=mix(vec3(.68,.65,.64),vec3(1.14,1.12,1.07),smoothstep(.20,.82,alpha));
@@ -390,6 +395,13 @@ export function ringMaterial(color,seed,{texture=null,procedural=false,planetRad
             // Ice and dust scatter on both faces. Grazing light remains visible,
             // with a broad inclination response rather than edge-on flicker.
             float inclination=.3+.7*sqrt(clamp(abs(dot(normalize(ringNormalWorld),direction)),0.,1.));
+            #ifdef PROCEDURAL_RING_DENSITY
+              // Thin dust brightens toward the star. Dense rings transmit less
+              // light when seen from the opposite face to the illuminator.
+              float forward=max(dot(-direction,toObserver),0.);
+              float face=dot(ringNormalWorld,direction)*dot(ringNormalWorld,toObserver);
+              inclination*=(.84+.36*(1.-ice)*forward*forward)*mix(1.-.48*ice,1.,smoothstep(-.04,.04,face));
+            #endif
             illumination+=stellarColors[i]*stellarIntensities[i]*shadow*inclination*.9;
           }
         }else{

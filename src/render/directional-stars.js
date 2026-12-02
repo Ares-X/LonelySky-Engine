@@ -64,6 +64,16 @@ export function createDirectionalStars({positions, colors, flux, magnitudes, ran
             fieldTint=mix(vec3(1.),distantStellarTint(knots,field),fieldWeight*smoothstep(.01,.72,field));
             directionalGain+=fieldWeight*(1.25*field+7.2*knots);
           }
+          if(uDistantStarGroup.z>0.){
+            vec3 q=vec3(dot(ray,uDistantFieldFacing.xyz),dot(ray,uDistantFieldPlane.xyz),
+              dot(ray,cross(uDistantFieldFacing.xyz,uDistantFieldPlane.xyz)));
+            float column=distantGroupColumn(q);
+            float grouped=visibleRank(min(1.,.065+.19*field+.92*column),distantStarRank(rank));
+            // Bright foreground sources remain distinct in the open halo.
+            grouped=max(grouped,1.-smoothstep(1.8,3.6,magnitude));
+            selected=mix(visibleRank(population,rank),grouped,uDistantFieldBlend);
+            directionalGain*=1.+uDistantFieldBlend*(.65+12.*column);
+          }
         }
         if(hostStrength>0.){
           float depth=stellarColumn(ray,hostCenter,hostNormal,hostFlattening,1.);

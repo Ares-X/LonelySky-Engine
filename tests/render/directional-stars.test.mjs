@@ -93,11 +93,14 @@ test('the directional field selects existing stars differently and preserves a s
     assert.ok(gain(1,{x:1},front,.1,smoothstep)>gain(1,{x:1},back,0,smoothstep));
     assert.ok(gain(1,{x:1},.72,.6,smoothstep)>gain(1,{x:1},.72,.1,smoothstep));
     assert.equal(stars.geometry.attributes.position.array,positions);
+    stars.userData.setDistantSkyField({...field,starGroup:[.2,-.1,.08,1.4]});
+    assert.deepEqual(uniforms.uDistantStarGroup.value.toArray(),[.2,-.1,.08,1.4]);
     stars.userData.setDistantSkyField();
     assert.equal(uniforms.uDistantFieldBlend.value,0);
     stars.userData.setDistantSkyField(field);
     assert.deepEqual(uniforms.uDistantFieldFacing.value.toArray(),field.facing);
     assert.deepEqual(uniforms.uDistantFieldStyle.value.toArray(),field.style);
+    assert.equal(uniforms.uDistantStarGroup.value.z,0);
     assert.equal(stars.geometry.attributes.position.array,positions);
   } finally {stars.userData.dispose();}
 });
