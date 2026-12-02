@@ -214,6 +214,13 @@ levels retain 16/32/48 density integration samples.
   mix, phase in radians, and warp amount. Strength, tint mix and island
   weighting range from 0 to 1. Both consumers copy values into existing uniforms.
   Omit the field or give it zero `blend` to disable it.
+  The optional `starGroup` controls a local concentration in this field.
+  Its first two components give the centre as direction cosines along the plane
+  normal and `cross(facing, plane)` on the forward hemisphere. Its third
+  component is a positive angular scale in direction-cosine units, and its
+  fourth is a nonnegative relative intensity. Lower island weights draw long
+  forked banks and higher weights draw compact cores. Surrounding sightlines
+  retain sparse foreground stars. Omitting the group uses the original field.
   Its optional `medium` uses the `starSea` shape and supplies procedural
   directional detail to the sky and lens when `starSea` is absent. Reflection
   curtains use asymmetric folds, absorbing columns and cavity walls attenuate

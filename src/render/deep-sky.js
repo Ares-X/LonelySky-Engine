@@ -685,7 +685,20 @@ vec3 distantStellarRadiance(vec3 ray,float streamPopulation) {
   vec3 lattice=ray*298.;
   streamPopulation=min(streamPopulation,1.);
   float field=max(population,streamPopulation);
-  float glint=distantStarGlint(lattice,length(fwidth(lattice)),field,field*fine);
+  float footprint=length(fwidth(lattice));
+  if(uDistantStarGroup.z>0.){
+    float group=distantGroupColumn(q);
+    // Dense patches resolve into separate stars. The same footprint-filtered
+    // angular catalogue recedes outside the banks, exposing the darker sky.
+    float members=group*(.14+1.85*smoothstep(.23,.76,.6*fine+.4*folds));
+    float count=clamp(.30*field+members,0.,1.);
+    float glint=distantStarGlint(lattice,footprint,count,count*fine);
+    vec3 clusterColor=mix(vec3(1.12,.88,.63),vec3(.61,.84,1.16),islands);
+    radiance+=clusterColor*members*(.035+.055*folds);
+    return radiance+mix(vec3(.85,.91,1.),clusterColor,count)*glint
+      *(.12+.84*field+15.*members+1.6*clusterGain);
+  }
+  float glint=distantStarGlint(lattice,footprint,field,field*fine);
   vec3 stars=mix(vec3(.75,.88,1.12),vec3(1.14,.94,.75),grain);
   return radiance+stars*glint*(.62+1.85*population+4.*clusterGain+2.3*streamPopulation);
 }
