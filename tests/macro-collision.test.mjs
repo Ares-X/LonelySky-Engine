@@ -195,3 +195,23 @@ test('empty or omitted macro providers preserve legacy collisions and validate o
     assert.throws(() => createCollisionWorld({ sector: () => [], bodyProvider: () => [bad] }).bodies(0), /Collision bounds bodies require|body.position/);
   }
 });
+
+test('bounds spheres retain the supplied owner and collision shell through a hull change', () => {
+  const owned = {id:'ordinary', type:'planet', position:[0,0,0], radius:100, collisionClearance:140, sectorIndex:73};
+  const world=boundsWorld([owned]);
+  const collision=createCollisionWorld({world,shipRadius:11.5});
+  try {
+    for (const hull of [11.5,7]) {
+      collision.setShipRadius(hull);
+      const hit=collision.ensureSafe(0,[128,0,0],zero,0);
+      assert.equal(hit.contact.sectorIndex,73);
+      close(hit.position,[140,0,0],.001);
+    }
+    world.bodiesInBounds=()=>[{...owned,collisionClearance:90}];
+    world.revision++;
+    assert.throws(()=>collision.ensureSafe(0,[128,0,0],zero,0),/clearance/);
+    world.bodiesInBounds=()=>[{...owned,sectorIndex:-1}];
+    world.revision++;
+    assert.throws(()=>collision.ensureSafe(0,[128,0,0],zero,0),/sectorIndex/);
+  } finally { collision.dispose(); }
+});

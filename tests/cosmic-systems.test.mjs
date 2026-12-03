@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { rotationFrame3, frameToWorld3 } from '../src/frame.js';
 import { encodeCell, wrapCell, CELL_SIZE } from '../src/coordinates.js';
 import { describeCosmicBody, cosmicBodyCenter, COSMIC_BODY_GRID_SIZE } from '../src/cosmic-bodies.js';
-import { describeCosmicSystem, cosmicSystemBodiesInBounds, cosmicGravitySourcesInBounds,
+import { orbitReservationGeometry, describeCosmicSystem, cosmicSystemBodiesInBounds, cosmicGravitySourcesInBounds,
   cosmicSystemOccupancyInBounds, COSMIC_SYSTEM_MAX_REACH } from '../src/cosmic-systems.js';
 import { evaluateBodyState, orbitalPeriod } from '../src/orbits.js';
 import { solidDistance, createSolidWorkspace } from '../src/solid-geometry.js';
@@ -176,4 +176,20 @@ test('placement-only orbit annuli contain complete moon spheres through every sa
     }
   }
   assert.ok(sampled >= 128);
+});
+
+test('a nested orbit reservation encloses inclined motion and handles a closed central hole', () => {
+  const parentOrbit={semiMajorAxis:6000,eccentricity:.45,mu:1e9,inclination:.5,ascendingNode:1.3};
+  const orbit={semiMajorAxis:1800,eccentricity:.28,mu:2e8,inclination:1.2,ascendingNode:.4,parentOrbit};
+  const position=[25000,-10000,4000], radius=75, geometry=orbitReservationGeometry(orbit,radius);
+  const solid={position,...geometry}, w=createSolidWorkspace(), period=orbitalPeriod(parentOrbit);
+  assert(geometry.shape.parts[0].innerRadius>0);
+  for(let step=0;step<=90;step++){
+    const {position:center}=evaluateBodyState({position,orbit},period*step/90);
+    assert(solidDistance(solid,center,w.distance,w).distance<=-radius+1e-7);
+  }
+  assert.equal(orbitReservationGeometry(orbit,1800).shape.parts[0].innerRadius,0);
+  for(const input of [{...orbit,eccentricity:1},{...orbit,semiMajorAxis:-1},{...orbit,parentOrbit:{...parentOrbit,inclination:NaN}}])
+    assert.throws(()=>orbitReservationGeometry(input,radius));
+  for(const shell of [-1,0,NaN,Infinity]) assert.throws(()=>orbitReservationGeometry(orbit,shell),/shell radius/);
 });

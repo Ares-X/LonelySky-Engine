@@ -1,6 +1,7 @@
 import { randomFromSeed, hashSeed } from './random.js';
 import { COSMIC_BODY_GRID_SIZE, cosmicSolidsInBounds } from './cosmic-bodies.js';
 import { frameToWorld3 } from './frame.js';
+import { orbitExtent } from './orbits.js';
 
 export const COSMIC_SYSTEM_REVISION = 1;
 // Includes every solid and finite gravity influence at every orbital phase.
@@ -105,8 +106,16 @@ function intersects(position, radius, bounds) {
   return squared <= radius * radius;
 }
 
-function orbitOccupancy(satellite, position) {
-  const orbit = satellite.orbit, node = orbit.ascendingNode, tilt = orbit.inclination;
+/** Full-phase annulus about a fixed focus. A nested moon can leave the
+ * parent plane by at most its own apoapsis, in any direction. */
+export function orbitReservationGeometry(elements, radius) {
+  const orbit = elements.parentOrbit ?? elements;
+  if (!(radius > 0) || !Number.isFinite(radius)) throw new RangeError('Orbit reservation requires a positive finite shell radius');
+  const reach = orbitExtent(elements);
+  const apoapsis = elements.parentOrbit ? orbitExtent(orbit) : reach;
+  const excursion = reach - apoapsis;
+  const node = orbit.ascendingNode ?? 0, tilt = orbit.inclination ?? 0;
+  if (!Number.isFinite(node) || !Number.isFinite(tilt)) throw new TypeError('Orbit reservation requires a finite plane orientation');
   const cn = Math.cos(node), sn = Math.sin(node), ci = Math.cos(tilt), si = Math.sin(tilt);
   // The full annulus is invariant under argumentOfPeriapsis. Its local X is
   // the ascending node, local Y the very same orbit normal used by Kepler,
@@ -114,12 +123,12 @@ function orbitOccupancy(satellite, position) {
   const frame = [cn, sn * si, sn * ci, sn, -cn * si, -cn * ci, 0, ci, -si];
   // Cover rounding in orbital rotation and translated million-unit centers.
   const slack = 1e-6 + 128 * Number.EPSILON * orbit.semiMajorAxis;
-  const halfHeight = satellite.radius + slack;
-  const innerRadius = orbit.semiMajorAxis * (1 - orbit.eccentricity) - halfHeight;
-  const outerRadius = orbit.semiMajorAxis * (1 + orbit.eccentricity) + halfHeight;
-  return { id: `${satellite.id}:orbit-occupancy`, parentId: satellite.parentId,
-    satelliteId: satellite.id, role: 'placement-reservation', position: [...position], frame,
-    boundsRadius: Math.hypot(outerRadius, halfHeight),
+  const halfHeight = radius + excursion + slack;
+  const innerRadius = Math.max(0, orbit.semiMajorAxis * (1 - orbit.eccentricity) - halfHeight);
+  const outerRadius = apoapsis + halfHeight;
+  const boundsRadius = Math.hypot(outerRadius, halfHeight);
+  if (!Number.isFinite(boundsRadius)) throw new RangeError('Orbit reservation exceeds finite bounds');
+  return { frame, boundsRadius,
     shape: { type: 'compound', parts: [{ type: 'annular-sector-slab', innerRadius, outerRadius,
       minY: -halfHeight, maxY: halfHeight, gapCenter: 0, gapHalfAngle: 0 }] } };
 }
@@ -139,7 +148,9 @@ function querySystems({ sectorIndex, bounds, seed = 'lonelysky' }, mode) {
     }
     for (const satellite of system.satellites) {
       if (mode === 'occupancy') {
-        const reservation = orbitOccupancy(satellite, position);
+        const reservation = {id: `${satellite.id}:orbit-occupancy`, parentId: satellite.parentId,
+          satelliteId: satellite.id, role: 'placement-reservation', position: [...position],
+          ...orbitReservationGeometry(satellite.orbit, satellite.radius)};
         if (intersects(position, reservation.boundsRadius, bounds)) result.push(reservation);
       } else {
         const envelope = mode === 'gravity' ? satellite.orbit.semiMajorAxis * (1 + satellite.orbit.eccentricity) + satellite.influence : satellite.boundsRadius;

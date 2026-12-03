@@ -120,8 +120,11 @@ without retaining or modifying them. The provider is independent of visibility.
 
 These descriptors require a stable nonempty string `id`, positive finite
 `radius`, `mu`, and `influence`, and a finite `position` in the calling cell's
-frame. For an orbiting source, `position` is its fixed focus; `orbit` uses the
-two-body elements below. The field snapshots descriptors and prepares samplers
+frame. From 0.14.5, providers can set `sectorIndex` to the owner's integer address
+in `[0, MAX_SECTOR]`. Both sampling methods report that address on `source`,
+defaulting to the queried cell. The observed position always uses the query
+frame. For an orbiting source, `position` is its fixed focus and `orbit` uses
+the two-body elements below. The field snapshots descriptors and prepares samplers
 at query time, then evaluates their centers and velocities at the supplied
 `timeSeconds` on each integration query without rebuilding candidate arrays.
 Repeated IDs contribute once. A bounds descriptor supersedes a local-sector
@@ -368,9 +371,14 @@ orbital envelopes intersect the query, with fixed orbital foci in the caller's
 sector frame. The engine queries each cached sector over `±(15000 + shipRadius)`
 and merges these sources into the same recovery, relative-motion chords and
 earliest-contact solver as local spheres. Stable IDs deduplicate sources;
-macro descriptors take precedence. Their clearance is `radius + shipRadius`;
-legacy sphere clearances remain unchanged. The 128-sector cache invalidates on
-world revision or an actual `setShipRadius` change.
+macro descriptors take precedence. By default the solver expands each sphere
+to `radius + shipRadius`. From 0.14.5, a provider can supply a finite
+`collisionClearance >= radius` as the complete ship-center exclusion radius.
+This explicit radius remains fixed when the ship changes hull. The provider's
+orbital envelope must include the full exclusion shell. An optional
+`sectorIndex` identifies the sphere's owning cell in collision results and
+defaults to the queried cell. Positions are always relative to the queried cell.
+The 128-sector cache invalidates on a world revision or ship radius change.
 
 `move(..., {timeSeconds, deltaTime, timeScale = 1})` separates orbital phase from
 physical ship time. `deltaTime` remains ship seconds; phase advances by physical
@@ -393,7 +401,13 @@ integrating celestial reflex motion or mutual perturbations.
 
 `cosmicSystemOccupancyInBounds` returns placement-only annular orbital bands.
 They keep generated static bodies and home approaches out of complete satellite
-paths. They must not be passed to the real collision world as walls: empty orbital
+paths. To reserve a custom body's orbit, call
+`orbitReservationGeometry(elements, radius)` with a positive shell radius in
+scene units. It returns `{frame, boundsRadius, shape}` about the fixed focus. For a
+moon with `parentOrbit`, the annulus follows the parent plane and includes the
+moon's maximum excursion in every direction plus the supplied radius. Supply
+the focus as the reservation's `position` in the query frame.
+These reservations must not be passed to the real collision world as walls: empty orbital
 space is traversable. Actual moving spheres come from `cosmicSystemBodiesInBounds`;
 finite gravity candidates come from `cosmicGravitySourcesInBounds`. Artificial
 rings receive no invented central point mass.

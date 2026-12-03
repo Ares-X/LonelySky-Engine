@@ -1,4 +1,4 @@
-import { CELL_SIZE, decodeCell, encodeCell, wrapCell as wrap } from './coordinates.js';
+import { CELL_SIZE, MAX_SECTOR, decodeCell, encodeCell, wrapCell as wrap } from './coordinates.js';
 import { createBodyStateSampler } from './orbits.js';
 
 // Legacy softened attraction or explicit mu in consistent caller-defined units.
@@ -92,7 +92,9 @@ export function createGravityField({ world, sector = world && (index => world.se
             || !(body.influence > 0) || !Number.isFinite(body.influence)) {
             throw new RangeError('Gravity bounds sources require positive finite radius, mu and influence');
           }
-          const descriptor = { ...body, sectorIndex, position: [...body.position],
+          const owner = body.sectorIndex === undefined ? sectorIndex : body.sectorIndex;
+          if (!Number.isSafeInteger(owner) || owner < 0 || owner > MAX_SECTOR) throw new RangeError('Bounds source sectorIndex is outside the address space');
+          const descriptor = { ...body, sectorIndex: owner, position: [...body.position],
             ...(body.orbit == null ? {} : { orbit: { ...body.orbit } }) };
           sources.push({ body: descriptor, sample: createBodyStateSampler(descriptor), influence: descriptor.influence, offset: zeroOffset });
           extendedIds.add(body.id);
