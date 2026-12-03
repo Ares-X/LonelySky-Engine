@@ -36,8 +36,10 @@ APIs. Version 0.14.2 lets a host describe regional star concentrations in the
 directional catalogue and deep sky. Procedural planetary rings also distinguish
 pale ice from warmer dust under the host's stellar lighting. Version 0.14.3
 resolves finer, broken bands as the camera approaches a procedural ring and
-lets stars trace the luminous filaments of the galactic medium. The minimal
-example uses the built-in generator.
+lets stars trace the luminous filaments of the galactic medium. In 0.14.4
+nearby rings reveal granular ice and translucent pockets. Molecular cavities
+can open into folded dust walls with gaps between their illuminated edges.
+The minimal example uses the built-in generator.
 
 ## Live showcase
 

@@ -476,21 +476,30 @@ vec3 stellarSea(vec3 direction, out float skyTransmission, out float streamPopul
   if(uSeaMorphF.x>0.) { // an empty molecular eye bounded by illuminated dust
     vec2 cavity=side/vec2(.6+spread*.3,.3+core*.4);
     cavity.y+=cavity.x*(.14+asymmetry*.25);
-    float eye=length(cavity);
-    float lightSide=cavity.y*.65-cavity.x*.56;
     if(uDistantMedium>0.) {
-      eye+=(broad-.5)*warp*.49+(middle-.5)*.12;
-      float litWall=smoothstep(-.17,.53,lightSide+(broad-.5)*.37);
-      float rim=exp(-seaSquare((eye-.81)/(.073+.060*middle)));
-      float shelf=exp(-seaSquare((eye-.98)/.21));
-      float nearWall=exp(-seaSquare((eye-.96)/.23))*(1.-litWall)*(.57+.43*eroded);
-      // The dark near lip extinguishes the unresolved sky behind it. The hole
-      // opens onto that sky, while three-dimensional foreground stars keep their light.
-      opticalDepth+=uSeaMorphF.x*sideFront*nearWall*uSeaDust.x*2.2;
-      float exposed=(rim*(.24+.76*eroded)+shelf*.44)*litWall;
-      mass+=uSeaMorphF.x*sideFront*(exposed*(.46+cloud*.57)+rim*.055);
+      // A blind end opens into two receding walls. The local seed sets the
+      // mouth direction; the near wall absorbs the sky where the far one glows.
+      vec2 axis=normalize(vec2(asymmetry*2.6,.38));
+      float along=dot(cavity,axis), across=dot(cavity,vec2(-axis.y,axis.x));
+      float bend=.63+asymmetry*.64;
+      float ridge=(along+.58-bend*across*across)*inversesqrt(1.+4.*bend*bend*across*across);
+      // A resistant shoulder indents the bright wall. The adjoining
+      // sheet peels away over this finite span, leaving sky between the lips.
+      float shoulder=smoothstep(-.06,.36,across)*(1.-smoothstep(.62,1.24,across));
+      ridge+=asymmetry*.93*shoulder+(broad-.5)*(.69+.23*warp)+(middle-.5)*.19;
+      float extent=1.-smoothstep(.28,1.35,along);
+      float exposure=smoothstep(-.57,.48,across+(broad-.5)*.43);
+      float crest=exp(-seaSquare(ridge/(.045+.077*middle)));
+      float bank=exp(-seaSquare((ridge+.15)/(.12+.15*broad)));
+      float lip=exp(-seaSquare((ridge-(.20+.28*broad)*shoulder)/(.032+.042*middle)));
+      float flakes=smoothstep(.26,.77,.67*middle+.33*fine);
+      float wall=uSeaMorphF.x*sideFront*extent;
+      mass+=wall*exposure*(crest*(.12+.65*flakes)+bank*(.16+.35*cloud)
+        +lip*shoulder*(.16+.65*flakes));
+      opticalDepth+=wall*(1.-exposure)*bank*(.70+.65*eroded)*uSeaDust.x*2.2;
     } else {
-      eye+=(broad-.5)*warp*.72+(middle-.5)*.14;
+      float lightSide=cavity.y*.65-cavity.x*.56;
+      float eye=length(cavity)+(broad-.5)*warp*.72+(middle-.5)*.14;
       float litWall=smoothstep(-.31,.55,lightSide+(broad-.5)*.53);
       mass+=uSeaMorphF.x*sideFront*exp(-seaSquare(eye-.75)*42.)*(.07+.93*litWall)*(.27+cloud*1.16);
     }

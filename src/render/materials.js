@@ -363,17 +363,31 @@ export function ringMaterial(color,seed,{texture=null,procedural=false,planetRad
       uniform vec2 ringRotation;
       ${stellarLightingGLSL}${ringDensityGLSL}
       #ifdef PROCEDURAL_RING_DENSITY
-      float grainHash(vec2 cell,float angularPeriod){
-        cell.y=mod(cell.y,angularPeriod);
+      vec3 grainHash(vec2 cell){
         vec3 h=fract(cell.xyx*vec3(.1031,.1030,.0973));
-        h+=dot(h,h.yzx+33.33);
-        return fract((h.x+h.y)*h.z);
+        h+=dot(h,h.yxz+33.33);
+        return fract((h.xxy+h.yzz)*h.zyx);
       }
-      float grainPatch(vec2 uv,float angularPeriod){
+      vec3 dustPatch(vec2 uv){
         vec2 cell=floor(uv),f=fract(uv);
         f=f*f*(3.-2.*f);
-        return mix(mix(grainHash(cell,angularPeriod),grainHash(cell+vec2(1.,0.),angularPeriod),f.x),
-                   mix(grainHash(cell+vec2(0.,1.),angularPeriod),grainHash(cell+1.,angularPeriod),f.x),f.y);
+        return mix(mix(grainHash(cell),grainHash(cell+vec2(1.,0.)),f.x),
+                   mix(grainHash(cell+vec2(0.,1.)),grainHash(cell+1.),f.x),f.y);
+      }
+      // One off-centre ice flake per cell. Its outline stays inside the cell
+      // and fades continuously to the unresolved column as it becomes subpixel.
+      float iceFlakes(vec2 uv,float footprint){
+        uv.x+=.5*mod(floor(uv.y),2.);
+        vec3 sampleId=grainHash(floor(uv));
+        float radius=.075+.24*sampleId.z*sampleId.z;
+        vec2 p=fract(uv)-.5-(sampleId.xy-.5)*(.94-2.*radius);
+        float axis=sampleId.x*6.2831853;
+        vec2 along=vec2(cos(axis),sin(axis));
+        vec2 face=abs(vec2(dot(p,along),dot(p,vec2(-along.y,along.x))));
+        float edge=max(max(face.x,face.y*(1.12+.54*sampleId.y)),(face.x+face.y)*.80)-radius;
+        float blur=max(footprint*.45,.018);
+        float chip=1.-smoothstep(-blur,blur,edge);
+        return chip*(sampleId.y-.39+.24*clamp(dot(p,along)/radius,-1.,1.));
       }
       #endif
       void main(){
@@ -394,23 +408,35 @@ export function ringMaterial(color,seed,{texture=null,procedural=false,planetRad
           color=mix(dustColor,vec3(.92,.95,.98),ice)*(1.+.15*wisps*(1.-smoothstep(.004,.026,pixel)));
           vec3 toEye=cameraPosition-worldPoint;
           vec3 toObserver=safeDirection(toEye);
-          // Unresolved particles form broken streaks along the local orbit.
-          // Fade by the projected cell size as the ring recedes edge-on.
-          vec2 tangent=vec2(-localPoint.y,localPoint.x)/r;
-          float turnPixel=(abs(dot(dFdx(localPoint.xy),tangent))+abs(dot(dFdy(localPoint.xy),tangent)))/(6.2831853*r);
-          float radialPixel=pixel/1.08;
-          float cellPixel=max(radialPixel*256.,turnPixel*672.+radialPixel*12.);
-          float nearWeight=(1.-smoothstep(.22,1.05,length(toEye)/planetRadius))*(1.-smoothstep(.25,.90,cellPixel));
+          // Work in the co-rotating ring plane, so a particle bed keeps its
+          // proportions at every azimuth, including across the polar seam.
+          float c=cos(ringRotation.y),s=sin(ringRotation.y);
+          vec2 bed=mat2(c,-s,s,c)*localPoint.xy;
+          float footprint=max(length(dFdx(localPoint.xy)),length(dFdy(localPoint.xy)));
+          float nearWeight=(1.-smoothstep(.25,.96,length(toEye)/planetRadius))*
+                           (1.-smoothstep(.30,.90,footprint*110.));
           if(nearWeight>0.){
-            float turn=(angle-ringRotation.y)/6.2831853;
-            vec2 uv=vec2(v*256.+.46*wisps+ringPattern(seed,8.)*31.,turn*672.+v*12.);
-            float coarse=grainPatch(uv,672.);
-            float fineWeight=1.-smoothstep(.25,.9,cellPixel*3.);
-            float grains=.62*(coarse-.5);
-            if(fineWeight>0.) grains+=fineWeight*(grainPatch(uv*3.+vec2(1.1*coarse,1.7),2016.)-.5);
-            color*=1.+nearWeight*(.44+.34*ice)*grains;
-            // A resolved break in the band reveals the sky or ice behind it.
-            alpha*=1.-.24*nearWeight*(1.-smoothstep(-.14,.10,grains));
+            bed+=vec2(ringPattern(seed,8.),ringPattern(seed,9.))*13.;
+            vec3 drift=dustPatch(bed*81.);
+            vec2 gritUV=bed*343.+2.3*drift.yz;
+            vec3 grit=dustPatch(gritUV);
+            float gritWeight=1.-smoothstep(.25,.92,footprint*343.);
+            float packing=(drift.x-.5)*.27+gritWeight*(grit.x-.5)*.73;
+            vec2 scatter=2.1*grit.yz+1.7*drift.xy;
+            float detail=0.;
+            float flakePixel=footprint*518.;
+            if(flakePixel<.95){
+              detail=iceFlakes(bed*518.+scatter,flakePixel)*(1.-smoothstep(.22,.95,flakePixel));
+              float finePixel=footprint*944.;
+              if(finePixel<.95){
+                vec2 fine=mat2(.8,.6,-.6,.8)*bed*944.-scatter.yx;
+                detail+=.77*iceFlakes(fine,finePixel)*(1.-smoothstep(.22,.95,finePixel));
+              }
+            }
+            float clearing=1.-smoothstep(-.30,.14,packing);
+            color*=1.+nearWeight*(packing*(.15+.15*ice)+detail*(.49+.48*ice));
+            alpha*=1.+nearWeight*(-.09-.25*clearing+.16*detail);
+            alpha=min(alpha,1.);
           }
         #else
           float alpha=ringDensity(r,seed,fwidth(r));
