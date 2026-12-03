@@ -121,3 +121,16 @@ test('bounds-provider invalid mass contracts fail explicitly before entering int
     assert.throws(() => createGravityField({ world: boundedWorld([body]) }).sample(0, [0, 0, 0]), /Gravity bounds sources require/);
   }
 });
+
+test('a bounds source keeps its owner while reporting position in the sampling frame', () => {
+  const body={...sphere('far-focus',[8000,500,300]), sectorIndex:73};
+  const field=createGravityField({world:boundedWorld([body])});
+  const result=field.sample(0,[7000,500,300]);
+  assert.equal(result.source.sectorIndex,73);
+  for (const sectorIndex of [-1,1.5,2**45]) {
+    const other=createGravityField({world:boundedWorld([{...body,sectorIndex}])});
+    assert.throws(()=>other.sample(0,[0,0,0]),/sectorIndex/);
+  }
+  assert.deepEqual(result.source.position,body.position);
+  assert.deepEqual(result.acceleration,[1,0,0]);
+});

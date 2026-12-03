@@ -39,6 +39,13 @@ resolves finer, broken bands as the camera approaches a procedural ring and
 lets stars trace the luminous filaments of the galactic medium. In 0.14.4
 nearby rings reveal granular ice and translucent pockets. Molecular cavities
 can open into folded dust walls with gaps between their illuminated edges.
+Version 0.14.5 lets streamed gravity sources and collision spheres report their
+home sector while the ship crosses sector boundaries. Hosts can also reserve
+space around a nested moon’s complete orbit when placing other objects.
+Black holes can opt into radial depth compression when a scene uses it for
+distant surfaces. [Physics provider contracts](docs/physics.md#macro-spheres-and-orbital-phase-rates)
+and [renderer options](docs/api.md).
+
 The minimal example uses the built-in generator.
 
 ## Live showcase

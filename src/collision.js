@@ -1,4 +1,4 @@
-import { CELL_SIZE, decodeCell, encodeCell, wrapCell as wrap } from './coordinates.js';
+import { CELL_SIZE, MAX_SECTOR, decodeCell, encodeCell, wrapCell as wrap } from './coordinates.js';
 import { createBodyStateSampler } from './orbits.js';
 import { createSolidWorkspace, solidDistance, sweepSolid, SolidQueryFailure } from './solid-geometry.js';
 
@@ -220,8 +220,14 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       if (!(body.radius > 0) || !Number.isFinite(body.radius)) throw new RangeError('Collision bounds bodies require a positive finite radius');
       if (ids.has(body.id)) continue;
       ids.add(body.id);
-      const descriptor = { id: body.id, name: body.name, type: body.type ?? 'planet', sectorIndex: index,
-        radius: body.radius, clearance: body.radius + shipRadius, position: [...body.position],
+      // Ordinary spheres supply their existing exclusion shell. Bare physical
+      // spheres (including moons and belt rocks) expand by the active hull.
+      const owner = body.sectorIndex === undefined ? index : body.sectorIndex;
+      if (!Number.isSafeInteger(owner) || owner < 0 || owner > MAX_SECTOR) throw new RangeError('Bounds source sectorIndex is outside the address space');
+      const clearance = body.collisionClearance ?? body.radius + shipRadius;
+      if (!Number.isFinite(clearance) || clearance < body.radius) throw new RangeError('Collision bounds clearance must contain the sphere');
+      const descriptor = { id: body.id, name: body.name, type: body.type ?? 'planet', sectorIndex: owner,
+        radius: body.radius, clearance, position: [...body.position],
         ...(body.orbit == null ? {} : { orbit: copyOrbit(body.orbit) }) };
       bodies.push({ body: descriptor, sample: createBodyStateSampler(descriptor) });
     }

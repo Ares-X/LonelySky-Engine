@@ -177,6 +177,10 @@ levels retain 16/32/48 density integration samples.
   Nebula update also accepts visibility; black holes expose `setVisibility`
   and `setSkyTransform`. Each nebula owns its geometry and material.
   Injected sky textures remain caller-owned.
+- `createBlackHole({cosmicDepth: true})` uses the engine's radial draw-depth
+  mapping beyond 160,000 scene units for the rasterization proxy and the optical
+  hit. Enable this for a perspective scene whose other surfaces use
+  `cosmicDrawDistance`. The default uses ordinary camera projection.
 - Nebula `userData.distanceToVolume(worldPosition)` accepts a Three.js `Vector3`
   and returns world-unit distance to its transformed box volume, including parent
   transforms that preserve orthogonal box axes (translation, rotation and scale,

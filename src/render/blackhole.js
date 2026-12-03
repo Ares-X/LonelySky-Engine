@@ -1,11 +1,21 @@
+import {COSMIC_DEPTH_GLSL} from '../cosmic-structures.js';
 import * as THREE from 'three';
 import { deepSkyShader, deepSkyUniforms, setDeepSkyEnvironment } from './deep-sky.js';
 
 const vertexShader = /* glsl */`
 varying vec3 vLocal;
+#ifdef COSMIC_RADIAL_DEPTH
+${COSMIC_DEPTH_GLSL}
+#endif
 void main() {
   vLocal = position;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 eye = modelViewMatrix * vec4(position,1.);
+  gl_Position = projectionMatrix * eye;
+  #ifdef COSMIC_RADIAL_DEPTH
+    float distance = length(eye.xyz);
+    if (distance > 160000.) gl_Position.z = projectionMatrix[2][2]*eye.z +
+      projectionMatrix[3][2]*distance/cosmicDrawDistance(distance);
+  #endif
 }
 `;
 
@@ -27,6 +37,9 @@ const float BOUND = 8.0;
 const vec3 DISK_NORMAL = vec3(0.0, 0.92847669, 0.37139068);
 const vec3 DISK_X = vec3(1.0, 0.0, 0.0);
 const vec3 DISK_Y = vec3(0.0, 0.37139068, -0.92847669);
+#ifdef COSMIC_RADIAL_DEPTH
+${COSMIC_DEPTH_GLSL}
+#endif
 ${deepSkyShader(Boolean(detailTexture))}
 
 float hash(vec2 p) {
@@ -355,7 +368,12 @@ void main() {
   } else {
     float depthDistance = firstDiskDistance > 0.0 ? firstDiskDistance : max(0.001, -b);
     vec3 depthPoint = uCamera + originalDirection * depthDistance;
-    vec4 clip = projectionMatrix * (viewMatrix * (uLocalToWorld * vec4(depthPoint, 1.0)));
+    vec3 eye = (viewMatrix * (uLocalToWorld * vec4(depthPoint, 1.0))).xyz;
+    #ifdef COSMIC_RADIAL_DEPTH
+      float distance = length(eye);
+      if (distance > 160000.0) eye *= cosmicDrawDistance(distance) / distance;
+    #endif
+    vec4 clip = projectionMatrix * vec4(eye, 1.0);
     #ifdef USE_REVERSED_DEPTH_BUFFER
       gl_FragDepth = clamp(clip.z / max(clip.w, 0.0001), 0.0, 1.0);
     #else
@@ -368,7 +386,7 @@ void main() {
 `;
 
 /** A view-dependent, bounded black-hole optical effect. radius is horizon scale. */
-export function createBlackHole({ radius = 600, seed = 0, skyTexture = null, detailTexture = null } = {}) {
+export function createBlackHole({ radius = 600, seed = 0, skyTexture = null, detailTexture = null, cosmicDepth = false } = {}) {
   const group = new THREE.Group();
   group.name = 'Black hole — curved light and accretion disk';
   const safeRadius = Number.isFinite(radius) && radius > 0 ? radius : 600;
@@ -391,7 +409,7 @@ export function createBlackHole({ radius = 600, seed = 0, skyTexture = null, det
   const geometry = new THREE.SphereGeometry(8, 48, 32);
   const material = new THREE.ShaderMaterial({
     uniforms, vertexShader, fragmentShader:opticalFragment(detailTexture),
-    defines:skyTexture?{BLACK_HOLE_SKY_MAP:1}:{},
+    defines:{...(skyTexture ? {BLACK_HOLE_SKY_MAP:1} : {}), ...(cosmicDepth ? {COSMIC_RADIAL_DEPTH:1} : {})},
     side: THREE.BackSide,
     transparent: true,
     depthTest: true,
