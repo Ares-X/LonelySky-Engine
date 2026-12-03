@@ -230,9 +230,10 @@ vec3 regionalStellarContinuum(vec3 direction) {
 
 // Eighteen spatial building blocks share seeded population, erosion and light.
 // Their controls are interpolated in world space, never chosen by a screen or clock.
-vec3 stellarSea(vec3 direction, out float skyTransmission, out float streamPopulation) {
+vec3 stellarSea(vec3 direction, out float skyTransmission, out float streamPopulation, out float filamentPopulation) {
   skyTransmission=1.;
   streamPopulation=0.;
+  filamentPopulation=0.;
   vec3 sumWeights=uSeaMorphA+uSeaMorphB+uSeaMorphC+uSeaMorphD+uSeaMorphE+uSeaMorphF;
   if(dot(sumWeights,vec3(1.))<=.000001)return vec3(0.);
   vec3 d=uSeaFrame*direction;
@@ -378,7 +379,9 @@ vec3 stellarSea(vec3 direction, out float skyTransmission, out float streamPopul
       float veil=exp(-.5*seaSquare((crosswise-.02)/(width*3.)));
       strands+=extent*breakup*(strand+.25*veil)*(1.-.16*k);
     }
-    mass+=uSeaMorphD.x*strands*sideFront*(.23+cloud)*transmission;
+    float filamentDensity=uSeaMorphD.x*strands*sideFront*transmission;
+    mass+=filamentDensity*(.23+cloud);
+    filamentPopulation=filamentDensity*uDistantMedium;
   }
   if(uSeaMorphD.y>0.) { // flattened stellar lens and faint annular envelope
     float lens=length(p/vec2(.8+spread*.4,.13+core*.16));
@@ -576,7 +579,7 @@ float distantStarGlint(vec3 lattice,float footprint,float field,float knots) {
 // frame. A narrower absorbing lane can split the broad disk into two banks.
 // Young associations instead light folded sheets. An outer halo has a thin,
 // low-contrast stream even when there is no nearby star-forming material.
-vec3 distantStellarRadiance(vec3 ray,float streamPopulation) {
+vec3 distantStellarRadiance(vec3 ray,float streamPopulation,float filamentPopulation) {
   vec3 axis=uDistantFieldPlane.xyz, forward=uDistantFieldFacing.xyz;
   vec3 q=vec3(dot(ray,forward),dot(ray,axis),dot(ray,cross(forward,axis)));
   float associationStrength=uDistantFieldStyle.x;
@@ -687,7 +690,7 @@ vec3 distantStellarRadiance(vec3 ray,float streamPopulation) {
   float field=max(population,streamPopulation);
   float footprint=length(fwidth(lattice));
   if(uDistantStarGroup.z>0.){
-    float group=distantGroupColumn(q);
+    float group=distantGroupColumn(q)+filamentPopulation;
     // Dense patches resolve into separate stars. The same footprint-filtered
     // angular catalogue recedes outside the banks, exposing the darker sky.
     float members=group*(.14+1.85*smoothstep(.23,.76,.6*fine+.4*folds));
@@ -705,10 +708,10 @@ vec3 distantStellarRadiance(vec3 ray,float streamPopulation) {
 
 vec3 deepSky(vec3 direction) {
   vec3 d=normalize(direction);
-  float skyTransmission,streamPopulation;
-  vec3 mediumLight=stellarSea(d,skyTransmission,streamPopulation);
+  float skyTransmission,streamPopulation,filamentPopulation;
+  vec3 mediumLight=stellarSea(d,skyTransmission,streamPopulation,filamentPopulation);
   vec3 sky=uSkyTint*uSkyBrightness*.055;
-  if(uDistantFieldBlend>0.)sky+=distantStellarRadiance(d,streamPopulation)*uDistantFieldBlend*uSeaQuiet;
+  if(uDistantFieldBlend>0.)sky+=distantStellarRadiance(d,streamPopulation,filamentPopulation)*uDistantFieldBlend*uSeaQuiet;
   if(uSkyContinuumStrength>=0.){
     if(uSkyContinuumStrength>0.)sky+=regionalStellarContinuum(d);
   } else if(uSkyBandStrength!=0.){

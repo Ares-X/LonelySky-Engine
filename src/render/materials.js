@@ -362,6 +362,20 @@ export function ringMaterial(color,seed,{texture=null,procedural=false,planetRad
       uniform vec3 tint,planetCenter,lightDir;uniform float seed,planetRadius,visibility;
       uniform vec2 ringRotation;
       ${stellarLightingGLSL}${ringDensityGLSL}
+      #ifdef PROCEDURAL_RING_DENSITY
+      float grainHash(vec2 cell,float angularPeriod){
+        cell.y=mod(cell.y,angularPeriod);
+        vec3 h=fract(cell.xyx*vec3(.1031,.1030,.0973));
+        h+=dot(h,h.yzx+33.33);
+        return fract((h.x+h.y)*h.z);
+      }
+      float grainPatch(vec2 uv,float angularPeriod){
+        vec2 cell=floor(uv),f=fract(uv);
+        f=f*f*(3.-2.*f);
+        return mix(mix(grainHash(cell,angularPeriod),grainHash(cell+vec2(1.,0.),angularPeriod),f.x),
+                   mix(grainHash(cell+vec2(0.,1.),angularPeriod),grainHash(cell+1.,angularPeriod),f.x),f.y);
+      }
+      #endif
       void main(){
         float r=length(localPoint.xy),v=(r-1.18)/1.08;
         vec3 color=tint;
@@ -378,7 +392,26 @@ export function ringMaterial(color,seed,{texture=null,procedural=false,planetRad
           float ice=smoothstep(.10,.64,alpha)*iceBelt;
           vec3 dustColor=mix(tint,vec3(.38,.25,.17),.65);
           color=mix(dustColor,vec3(.92,.95,.98),ice)*(1.+.15*wisps*(1.-smoothstep(.004,.026,pixel)));
-          vec3 toObserver=safeDirection(cameraPosition-worldPoint);
+          vec3 toEye=cameraPosition-worldPoint;
+          vec3 toObserver=safeDirection(toEye);
+          // Unresolved particles form broken streaks along the local orbit.
+          // Fade by the projected cell size as the ring recedes edge-on.
+          vec2 tangent=vec2(-localPoint.y,localPoint.x)/r;
+          float turnPixel=(abs(dot(dFdx(localPoint.xy),tangent))+abs(dot(dFdy(localPoint.xy),tangent)))/(6.2831853*r);
+          float radialPixel=pixel/1.08;
+          float cellPixel=max(radialPixel*256.,turnPixel*672.+radialPixel*12.);
+          float nearWeight=(1.-smoothstep(.22,1.05,length(toEye)/planetRadius))*(1.-smoothstep(.25,.90,cellPixel));
+          if(nearWeight>0.){
+            float turn=(angle-ringRotation.y)/6.2831853;
+            vec2 uv=vec2(v*256.+.46*wisps+ringPattern(seed,8.)*31.,turn*672.+v*12.);
+            float coarse=grainPatch(uv,672.);
+            float fineWeight=1.-smoothstep(.25,.9,cellPixel*3.);
+            float grains=.62*(coarse-.5);
+            if(fineWeight>0.) grains+=fineWeight*(grainPatch(uv*3.+vec2(1.1*coarse,1.7),2016.)-.5);
+            color*=1.+nearWeight*(.44+.34*ice)*grains;
+            // A resolved break in the band reveals the sky or ice behind it.
+            alpha*=1.-.24*nearWeight*(1.-smoothstep(-.14,.10,grains));
+          }
         #else
           float alpha=ringDensity(r,seed,fwidth(r));
           color*=mix(vec3(.68,.65,.64),vec3(1.14,1.12,1.07),smoothstep(.20,.82,alpha));

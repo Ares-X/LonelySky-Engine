@@ -34,7 +34,9 @@ terrain. It updates procedural nebulae, gas-giant weather and stellar surfaces.
 Regional catalogues and image maps are supplied through the host integration
 APIs. Version 0.14.2 lets a host describe regional star concentrations in the
 directional catalogue and deep sky. Procedural planetary rings also distinguish
-pale ice from warmer dust under the host's stellar lighting. The minimal
+pale ice from warmer dust under the host's stellar lighting. Version 0.14.3
+resolves finer, broken bands as the camera approaches a procedural ring and
+lets stars trace the luminous filaments of the galactic medium. The minimal
 example uses the built-in generator.
 
 ## Live showcase
