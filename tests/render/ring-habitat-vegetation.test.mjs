@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import * as THREE from 'three';
 import {createRingHabitatVegetation,ringHabitatStandProbability} from '../../src/render/ring-habitat-vegetation.js';
 import {createRingHabitat,RING_HABITAT_ECOLOGY} from '../../src/ring-habitat.js';
@@ -31,6 +32,35 @@ function fixture(shadowUniforms,foliageMaterial=null){
   assert.ok(selected,'fixture has an eligible real terrain shoulder');
   const update=()=>group.userData.update({body,camera,viewportHeight:1000,pixelRatio:1});
   return {group,body,camera,update};
+}
+
+function crownComponentThickness(position,faces){
+  const a=new THREE.Vector3(),b=new THREE.Vector3(),c=new THREE.Vector3(),ab=new THREE.Vector3(),ac=new THREE.Vector3(),cross=new THREE.Vector3();
+  const projected=new THREE.Vector3(),minimum=new THREE.Vector3(Infinity,Infinity,Infinity),maximum=new THREE.Vector3(-Infinity,-Infinity,-Infinity),edges=new Map();
+  let volume=0;
+  for(const face of faces){
+    const at=face*3;a.fromBufferAttribute(position,at);b.fromBufferAttribute(position,at+1);c.fromBufferAttribute(position,at+2);
+    cross.crossVectors(ab.subVectors(b,a),ac.subVectors(c,a));
+    volume+=a.dot(new THREE.Vector3().crossVectors(b,c))/6;
+    // Each closed surface projects both entering and exiting faces. The
+    // quarter factor includes that pair and cross's twice-triangle-area.
+    projected.x+=Math.abs(cross.x)*.25;projected.y+=Math.abs(cross.y)*.25;projected.z+=Math.abs(cross.z)*.25;
+    const vertices=[a,b,c];
+    for(let i=0;i<3;i++){
+      minimum.min(vertices[i]);maximum.max(vertices[i]);
+      const from=vertices[i].toArray().join(','),to=vertices[(i+1)%3].toArray().join(','),forward=from<to,key=forward?`${from}/${to}`:`${to}/${from}`,edge=edges.get(key)??[0,0];
+      edge[0]++;edge[1]+=forward?1:-1;edges.set(key,edge);
+    }
+  }
+  const span=Math.max(maximum.x-minimum.x,maximum.y-minimum.y,maximum.z-minimum.z);
+  const thickness=volume/Math.max(projected.x,projected.y,projected.z);
+  return {volume,ratio:thickness/span,closed:[...edges.values()].every(([count,direction])=>count===2&&direction===0)};
+}
+
+function assertLowCrownThickness(component){
+  // A low-LOD solid bough may have notches, but its effective mean thickness
+  // must remain at least one tenth of its longest extent: no thin sprays.
+  assert.ok(component.ratio>=.10,'low crown effective thickness must prevent an aspect ratio above 10:1');
 }
 
 test('near-field allocation is lazy and roots lie on actual retained top triangles above the sea',()=>{
@@ -208,23 +238,34 @@ test('all three decorative limb/needle geometries are closed, outward, finite an
       assert.equal(count,2,'each decorative component has a closed surface');assert.equal(direction,0,'shared edges have opposite winding');
       parents[owner(faces[0])]=owner(faces[1]);
     }
-    const volumes=new Map(),areas=new Map(),heightBounds=new Map(),leafComponents=new Set();
+    const volumes=new Map(),areas=new Map(),heightBounds=new Map(),leafComponents=new Set(),componentFaces=new Map();
     for(let i=0;i<faceVolumes.length;i++){
       const component=owner(i);volumes.set(component,(volumes.get(component)??0)+faceVolumes[i]);areas.set(component,(areas.get(component)??0)+faceAreas[i]);
       if(parts.getX(i*3)===1){
         leafComponents.add(component);
+        const faces=componentFaces.get(component)??[];faces.push(i);componentFaces.set(component,faces);
         const bounds=heightBounds.get(component)??[Infinity,-Infinity];
         for(let vertex=0;vertex<3;vertex++){const y=p.getY(i*3+vertex);bounds[0]=Math.min(bounds[0],y);bounds[1]=Math.max(bounds[1],y);}
         heightBounds.set(component,bounds);
       }
     }
     assert.ok(volumes.size>1);for(const signedVolume of volumes.values())assert.ok(signedVolume>0,'every closed decorative component winds outward');
-    const bulk=[...leafComponents].filter(component=>volumes.get(component)/Math.pow(areas.get(component),1.5)>=.05);
     if(detail===0){
       assert.ok(leafComponents.size>1,'far crown has overlapping solid branch lobes rather than one exposed cone');
-      assert.equal(bulk.length,leafComponents.size,'every far-crown component retains real volume rather than sparse thin sprays');
+      for(const component of leafComponents)assertLowCrownThickness(crownComponentThickness(p,componentFaces.get(component)));
       assert.ok([...heightBounds.values()].some(([low,high])=>high-low>=.75),'one closed continuous crown body spans most of the tree height');
+      // Flatten exactly one real outer bough, leaving the continuous core and
+      // every other bough intact. Closure and positive volume alone must not
+      // let that paper-thin component pass the low-LOD solid-crown contract.
+      const branch=[...leafComponents].find(component=>{const [low,high]=heightBounds.get(component);return high-low<.75;});
+      assert.notEqual(branch,undefined);const faces=componentFaces.get(branch),thin=p.clone(),[low,high]=heightBounds.get(branch),centre=(low+high)*.5;
+      for(const face of faces)for(let vertex=0;vertex<3;vertex++){const at=face*3+vertex;thin.setY(at,centre+(p.getY(at)-centre)*.01);}
+      const flattened=crownComponentThickness(thin,faces),original=crownComponentThickness(p,faces);
+      assert.equal(flattened.closed,true,'the negative control remains a closed outward-oriented component');
+      assert.ok(flattened.volume>0);assert.ok(Math.abs(flattened.volume/original.volume-.01)<1e-4,'only bough thickness was reduced');
+      assert.throws(()=>assertLowCrownThickness(flattened),/effective thickness/,'one thin bough cannot hide behind the unchanged solid crown');
     }else{
+      const bulk=[...leafComponents].filter(component=>volumes.get(component)/Math.pow(areas.get(component),1.5)>=.05);
       assert.ok(bulk.length<=1,'only the continuous crown core is volumetric; outer needle sprays remain thin');
     }
     assert.ok(volume>0);assert.ok(trunk>0&&crown>trunk);assert.equal(minY,0);assert.equal(maxY,1);
@@ -519,37 +560,52 @@ test('foliage bundle records are constructor-owned, shared across LODs and keep 
   finally{isolated.userData.dispose();}
 });
 
-test('atlas sprays cover the complete twig rectangle without mapping trunks or continuous cores',()=>{
+test('atlas crowns retain real roots and use complete thick cutout twigs instead of opaque near filler',()=>{
   const color=new THREE.DataTexture(new Uint8Array(4),1,1),alpha=new THREE.DataTexture(new Uint8Array(4),1,1);
-  const {group,update}=fixture(undefined,{color,alpha,uvRect:[.640625,.6171875,.953125,.96875]});
+  const {group,body,update}=fixture(undefined,{color,alpha,uvRect:[.640625,.6171875,.953125,.96875]}),control=fixture();
+  const wood=g=>{const h=createHash('sha256');for(let i=0;i<g.attributes.position.count;i+=3)if(g.attributes.treePart.getX(i)===0)for(const a of Object.values(g.attributes))if(!a.isInstancedBufferAttribute){const first=i*a.itemSize;h.update(new Uint8Array(a.array.buffer,a.array.byteOffset+first*a.array.BYTES_PER_ELEMENT,3*a.itemSize*a.array.BYTES_PER_ELEMENT));}return h.digest('hex');};
   try{
-    update();
+    assert.deepEqual(body.center,control.body.center);update();control.update();
+    assert.equal(group.userData.stats.instances,control.group.userData.stats.instances);
+    assert.deepEqual(group.userData.stats.lodInstances,control.group.userData.stats.lodInstances);
     for(let detail=0;detail<3;detail++){
-      const g=group.children[detail].geometry,p=g.attributes.position,uv=g.attributes.treeUV,part=g.attributes.treePart;
-      assert.equal(uv.itemSize,3);assert.equal(uv.count,p.count);
+      const g=group.children[detail].geometry,reference=control.group.children[detail].geometry,p=g.attributes.position,uv=g.attributes.treeUV,part=g.attributes.treePart;
+      assert.equal(p.count/3,[800,2000,7472][detail]);assert.equal(uv.itemSize,3);assert.equal(uv.count,p.count);
       assert.equal(group.userData.shadowMeshes[detail].geometry.attributes.treeUV,uv,'shadow views borrow identical static UVs');
-      let mapped=0,unmappedFoliage=0,uvArea=0;
+      assert.equal(group.userData.shadowCasters[detail].geometry,g,'actual caster uses this same cutout geometry');
+      assert.equal(wood(g),wood(reference),'atlas representation never replaces or deforms actual wood');
+      for(const[name,a]of Object.entries(g.attributes))if(a.isInstancedBufferAttribute||detail===0)assert.deepEqual(a.array,reference.attributes[name].array,'roots/shape/coverage and complete lowLOD stay independent of the atlas representation');
+      const parents=Array.from({length:p.count/3},(_,i)=>i),edges=new Map(),owner=i=>{while(parents[i]!==i)i=parents[i];return i;};
       for(let i=0;i<p.count;i+=3){
         const tag=uv.getZ(i);assert.equal(uv.getZ(i+1),tag);assert.equal(uv.getZ(i+2),tag);
         for(let j=0;j<3;j++){
           assert.ok(uv.getX(i+j)>=0&&uv.getX(i+j)<=1&&uv.getY(i+j)>=0&&uv.getY(i+j)<=1);
-          if(part.getX(i+j)===0)assert.equal(uv.getZ(i+j),0,'wood never samples the foliage atlas');
+          if(part.getX(i+j)===0)assert.equal(tag,0,'wood never samples the foliage atlas');
+          else assert.equal(tag,detail===0?0:1,'every near foliage surface consumes the shared alpha; no opaque filler');
+          const from=[p.getX(i+j),p.getY(i+j),p.getZ(i+j)].join(','),next=i+(j+1)%3,to=[p.getX(next),p.getY(next),p.getZ(next)].join(','),key=from<to?from+'/'+to:to+'/'+from,face=i/3;
+          if(edges.has(key))parents[owner(face)]=owner(edges.get(key));else edges.set(key,face);
         }
-        if(tag){
-          mapped++;
-          uvArea+=Math.abs((uv.getX(i+1)-uv.getX(i))*(uv.getY(i+2)-uv.getY(i))-(uv.getY(i+1)-uv.getY(i))*(uv.getX(i+2)-uv.getX(i)))*.5;
-        }else if(part.getX(i)===1)unmappedFoliage++;
       }
-      assert.ok(unmappedFoliage>0,'continuous crown cores preserve their procedural far-field mean');
-      if(detail===0)assert.equal(mapped,0);
-      else{
-        const trianglesPerSpray=detail===1?20:24,sprays=mapped/trianglesPerSpray;
-        assert.ok(mapped>0);assert.ok(Math.abs(uvArea-sprays*2)<1e-4,'both broad sides span the full atlas rectangle; the old concave fan cannot clip twig tips');
+      if(detail>0){
+        const components=new Map();for(let face=0;face<p.count/3;face++)if(part.getX(face*3)===1){const id=owner(face),faces=components.get(id)??[];faces.push(face);components.set(id,faces);}assert.ok(components.size>0);
+        for(const faces of components.values()){
+          const shape=crownComponentThickness(p,faces);assert.ok(shape.closed&&shape.volume>0);assert.ok(shape.ratio>=.03,'each mapped twig has finite3Dthickness instead of a coplanar card');
+          let area=0;for(const face of faces){const i=face*3;area+=Math.abs((uv.getX(i+1)-uv.getX(i))*(uv.getY(i+2)-uv.getY(i))-(uv.getY(i+1)-uv.getY(i))*(uv.getX(i+2)-uv.getX(i)))*.5;}
+          assert.ok(Math.abs(area-2)<1e-4,'each closed cutout twig spans the complete atlas rectangle on both broad sides');
+        }
+        if(detail===1){
+          // Preserve UVs/closure while flattening one real leaf cluster. The
+          // same thickness contract must reject it without relying on face count.
+          const faces=components.values().next().value,thin=p.clone(),min=[Infinity,Infinity,Infinity],max=[-Infinity,-Infinity,-Infinity];
+          for(const face of faces)for(let j=0;j<3;j++)for(let k=0;k<3;k++){const v=p.getComponent(face*3+j,k);min[k]=Math.min(min[k],v);max[k]=Math.max(max[k],v);}
+          const span=max.map((v,k)=>v-min[k]),axis=span.indexOf(Math.min(...span)),centre=(min[axis]+max[axis])*.5;
+          for(const face of faces)for(let j=0;j<3;j++){const at=face*3+j;thin.setComponent(at,axis,centre+(p.getComponent(at,axis)-centre)*.001);}
+          const flattened=crownComponentThickness(thin,faces);assert.ok(flattened.closed&&flattened.volume>0);assert.ok(flattened.ratio<.03,'a closed positive-volume paper cluster cannot pass the3Dcontract');
+        }
       }
-      assert.ok(p.count/3<=[800,2000,7472][detail],'UV support does not add geometry');
       const array=uv.array;update();assert.equal(g.attributes.treeUV.array,array,'UVs remain static through warm updates');
     }
-  }finally{group.userData.dispose();color.dispose();alpha.dispose();}
+  }finally{group.userData.dispose();control.group.userData.dispose();color.dispose();alpha.dispose();}
 });
 
 test('dispose releases all owned LOD/shadow wrappers and materials once, leaving borrowed terrain intact',()=>{

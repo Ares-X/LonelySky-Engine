@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {RING_HABITAT_AIR_GLSL,RING_HABITAT_ATMOSPHERE_GLSL} from '../../src/render/ring-habitat-atmosphere.js';
+import {HABITAT_PROCEDURAL_DENSITY_SCALE,HABITAT_PROCEDURAL_CHANNEL_MEANS,HABITAT_PROCEDURAL_WEATHER_MEANS,RING_HABITAT_AIR_GLSL,RING_HABITAT_ATMOSPHERE_GLSL} from '../../src/render/ring-habitat-atmosphere.js';
 import {COSMIC_WORLD_SCENE_DEPTH_GLSL} from '../../src/render/cosmic-scene-depth.js';
-import {HABITAT_CONDENSATION_NORMALIZER,HABITAT_HEIGHT_CHANNEL_MEANS,HABITAT_HEIGHT_WEATHER} from '../../src/render/ring-habitat-cloud-noise.js';
 
 const clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
 const smoothstep=(a,b,x)=>{const t=clamp((x-a)/(b-a),0,1);return t*t*(3-2*t);};
@@ -69,9 +68,9 @@ function rayCellKernel(){
 }
 
 function condensationKernel(){
-  // Execute the uploaded final density branch; only the stationary texture
-  // lookup is supplied as four channels. Geometry/weather sampling precede it.
-  const start=RING_HABITAT_AIR_GLSL.indexOf('  vec4 massWeights=habitatHeightWeights(');
+  // Execute the final density branch with known procedural condensate and
+  // weather inputs. Geometry and weather sampling precede it.
+  const start=RING_HABITAT_AIR_GLSL.indexOf('  float local=0.;');
   const end=RING_HABITAT_AIR_GLSL.indexOf('\n}\nfloat habitatCellBoundary',start);
   assert.ok(start>=0&&end>start);
   const source=RING_HABITAT_AIR_GLSL.slice(start,end)
@@ -82,22 +81,16 @@ function condensationKernel(){
   const pairs=RING_HABITAT_AIR_GLSL.match(/const vec2 HABITAT_HEIGHT_WEATHER\[4\]=vec2\[4\]\(([^;]+)\);/)?.[1];
   assert.ok(pairs);
   const weather=[...pairs.matchAll(/vec2\(([^)]+)\)/g)].map(m=>m[1].split(',').map(Number));
-  assert.deepEqual(means,Array.from(HABITAT_HEIGHT_CHANNEL_MEANS));assert.deepEqual(weather,HABITAT_HEIGHT_WEATHER.map(p=>Array.from(p)));
-  const execute=Function('lo','hi','height','weather','envelope','weatherFilter','uHabitatClimate','inputChannels','uHabitatCloudNormalizer','HABITAT_HEIGHT_CHANNEL_MEANS','HABITAT_HEIGHT_WEATHER','habitatHeightWeights','vec4','mix','dot','edge',source);
+  assert.deepEqual(means,Array.from(HABITAT_PROCEDURAL_CHANNEL_MEANS));assert.deepEqual(weather,HABITAT_PROCEDURAL_WEATHER_MEANS.map(p=>Array.from(p)));
+  const execute=Function('lo','hi','height','weather','envelope','weatherFilter','uHabitatClimate','inputChannels','HABITAT_DENSITY_SCALE','HABITAT_HEIGHT_CHANNEL_MEANS','HABITAT_HEIGHT_WEATHER','habitatHeightWeights','vec4','mix','dot','edge',source);
   const dot=(a,b)=>a.reduce((sum,value,i)=>sum+value*b[i],0);
   const weatherPairs=weather.map(([x,y])=>({x,y}));
-  return (envelope,weather,footprint,climate,channels,lo=.8,hi=lo,height=1,edge=1)=>execute(lo,hi,height,weather,envelope,smoothstep(.3,1.1,footprint/6500),climate,channels,HABITAT_CONDENSATION_NORMALIZER,means,weatherPairs,kernel('habitatHeightWeights'),v=>[v,v,v,v],mix,dot,edge);
+  return (envelope,weather,footprint,climate,channels,lo=.8,hi=lo,height=1,edge=1)=>execute(lo,hi,height,weather,envelope,smoothstep(.3,1.1,footprint/6500),climate,channels,HABITAT_PROCEDURAL_DENSITY_SCALE,means,weatherPairs,kernel('habitatHeightWeights'),v=>[v,v,v,v],mix,dot,edge);
 }
 
-// Independent interpolation reference: zero at C=0, four baked channel knots.
-function referenceHeightWeights(z){
-  if(z<=0||z>=1)return [0,0,0,0];
-  const c=1-z,position=c*4,index=Math.floor(position),fraction=position-index,bottom=smoothstep(0,.09,z);
-  const values=[0,0,0,0];
-  if(index>0)values[index-1]=(1-fraction)*bottom;
-  if(index<4)values[index]+=fraction*bottom;
-  return values;
-}
+// Point density is the authority. Independent numerical quadrature below
+// integrates it without duplicating the shader's analytic primitive.
+function referenceHeightWeights(z){return [1,2,3,4].map(k=>kernel('habitatHeightWeight')(z,k));}
 
 function shaderInteger(name){
   const match=RING_HABITAT_AIR_GLSL.match(new RegExp(`const int ${name}=(\\d+);`));
@@ -127,6 +120,45 @@ function replaceBlock(source,marker,replacement){
   }
   return source.slice(0,start)+replacement+source.slice(end);
 }
+
+function functionBody(name){
+  const start=RING_HABITAT_AIR_GLSL.indexOf(` ${name}(`);assert.ok(start>=0,name);
+  const open=RING_HABITAT_AIR_GLSL.indexOf('{',start);let end=open+1,depth=1;
+  for(;depth;end++){
+    if(RING_HABITAT_AIR_GLSL[end]==='{')depth++;
+    else if(RING_HABITAT_AIR_GLSL[end]==='}')depth--;
+  }
+  return RING_HABITAT_AIR_GLSL.slice(open+1,end-1);
+}
+
+test('cloud axial and broken-arc boundaries stay empty with a smooth interior feather',()=>{
+  const body=functionBody('habitatAirEdge').replace(/\bfloat\s+(\w+)/g,'let $1');
+  const edge=Function('point','shell','gap','height','smoothstep','abs','atan','sin','cos',body);
+  const expression=functionBody('habitatCloudDensity').match(/float edge=habitatAirEdge\(point,shell,gap,([^;]+)\);/)?.[1];
+  assert.ok(expression);
+  const cloudHeight=Function('height',`return ${expression};`);
+  const shell={x:.9,y:1,z:-.1,w:.1},gap={x:0,y:.2,z:1,w:0},height=.005;
+  const at=(y,a,cloud=true)=>edge({x:Math.cos(a),y,z:Math.sin(a)},shell,gap,cloud?cloudHeight(height):height,
+    smoothstep,Math.abs,Math.atan2,Math.sin,Math.cos);
+  for(const y of [-.11,-.1,.1,.11])assert.equal(at(y,1),0);
+  for(const a of [-.19,0,.19])assert.equal(at(0,a),0);
+  for(const upper of [false,true]){
+    const atDistance=d=>at(upper?shell.w-d:shell.z+d,1),h=1e-5;
+    assert.ok(atDistance(h)>0&&atDistance(h/4)/h*4<atDistance(h)/h*.4,'axial derivative tends to zero');
+    assert.ok(atDistance(height*.5)<at(upper?shell.w-height*.5:shell.z+height*.5,1,false),'cloud opacity fades before the narrow air edge');
+  }
+  const h=1e-5;
+  assert.ok(at(0,gap.y+h)>0&&at(0,gap.y+h/4)*4<at(0,gap.y+h)*.4,'gap derivative also tends to zero');
+  assert.equal(at(0,1),1,'the feather leaves the central volume intact');
+  // Sweep both sides of a rotated break, including the wrapped azimuth seam.
+  gap.x=Math.PI-.12;gap.z=Math.cos(gap.x);gap.w=Math.sin(gap.x);
+  for(const halfAngle of [.2,.74,.76,1.8,3.])for(let i=0;i<=720;i++){
+    gap.y=halfAngle;
+    const a=-Math.PI+i*Math.PI/360;
+    const distance=Math.abs(Math.atan2(Math.sin(a-gap.x),Math.cos(a-gap.x)));
+    assert.ok(Math.abs(at(0,a)-smoothstep(halfAngle,halfAngle+2*height,distance))<1e-12);
+  }
+});
 
 function opticalStreamRule(){
   const start=RING_HABITAT_AIR_GLSL.indexOf('  int airIndex=0,cloudIndex=0;');
@@ -268,24 +300,27 @@ test('transparent and optically thin cloud halves have finite source limits with
   }
 });
 
-test('height chooses the four pre-condensed knots with a zero bottom and contracting top support',()=>{
-  const weight=kernel('habitatHeightWeight');
+test('finite cloud clumps have sparse smooth ends and an interior dense body',()=>{
+  const weight=kernel('habitatHeightWeight');let peak=0;
+  const mean=z=>referenceHeightWeights(z).reduce((sum,w,k)=>sum+w*HABITAT_PROCEDURAL_CHANNEL_MEANS[k],0);
   for(let i=0;i<=2000;i++){
-    const z=i/2000,expected=referenceHeightWeights(z),actual=[1,2,3,4].map(k=>weight(z,k));
-    for(let k=0;k<4;k++)assert.ok(Math.abs(actual[k]-expected[k])<1e-14);
-    assert.ok(actual.every(v=>Number.isFinite(v)&&v>=0&&v<=1));
-    assert.ok(actual.reduce((a,b)=>a+b,0)<=1+1e-14);
+    const z=i/2000,actual=referenceHeightWeights(z),sum=actual.reduce((a,b)=>a+b,0);
+    assert.ok(actual.every(v=>Number.isFinite(v)&&v>=0));
+    assert.ok(sum/HABITAT_PROCEDURAL_DENSITY_SCALE<=1,'unit channels cannot produce unbounded normalized density');
+    assert.ok(actual.filter(v=>v>0).length<=2,'condensed knot interpolation uses adjacent density channels');peak=Math.max(peak,mean(z));
   }
   for(const z of [-1,0,1,2])assert.deepEqual([1,2,3,4].map(k=>weight(z,k)),[0,0,0,0]);
-  for(const [z,channel] of [[.25,2],[.5,1],[.75,0]])
-    assert.deepEqual([1,2,3,4].map(k=>weight(z,k)),[0,1,2,3].map(k=>Number(k===channel)));
-  for(const z of [1e-7,1-1e-7])assert.ok([1,2,3,4].map(k=>weight(z,k)).reduce((a,b)=>a+b,0)<1e-6);
+  assert.ok(peak>.1&&peak>100*mean(.05)&&peak>100*mean(.95),'a clump grows into its body instead of starting as a dense basal carpet');
+  for(const upper of [false,true]){
+    const h=1e-4,at=e=>mean(upper?1-e:e)/e;
+    assert.ok(at(h)>0);assert.ok(at(h/4)<at(h)*.4,'density derivative tends to zero at each finite end');
+  }
 });
 
 test('resolved density uses the same height weights and leaves genuine empty pores and clear geography empty',()=>{
   const run=condensationKernel(),channels=[.01,.15,.4,.8],base=kernel('habitatCloudBase');
   for(const weather of [.64,.8,1])for(const z of [-.1,0,.03,.09,.2,.5,.8,1,1.2]){
-    const h=base(weather)+z*1.10,w=referenceHeightWeights(z),expected=w.reduce((sum,v,k)=>sum+v*channels[k],0)/HABITAT_CONDENSATION_NORMALIZER;
+    const h=base(weather)+z*1.10,w=referenceHeightWeights(z),expected=w.reduce((sum,v,k)=>sum+v*channels[k],0)/HABITAT_PROCEDURAL_DENSITY_SCALE;
     assert.ok(Math.abs(run(1,weather,0,0,channels,h)-expected)<1e-14);
     assert.equal(run(1,weather,0,0,[0,0,0,0],h),0);
     assert.equal(run(0,weather,0,0,channels,h),0);
@@ -293,11 +328,11 @@ test('resolved density uses the same height weights and leaves genuine empty por
   }
 });
 
-test('unresolved weather uses newly measured area and channel means through the same height operator',()=>{
+test('unresolved weather uses area and condensation means through the same height operator',()=>{
   const run=condensationKernel(),heightWeights=kernel('habitatHeightWeights');
   for(let climate=0;climate<4;climate++)for(const h of [.5,.65,.8,1,1.3,1.6,1.8])for(const envelope of [0,.2,1]){
-    const [area,raw]=HABITAT_HEIGHT_WEATHER[climate],w=heightWeights(h,h,1,raw);
-    const expected=area*w.reduce((sum,v,k)=>sum+v*HABITAT_HEIGHT_CHANNEL_MEANS[k],0)/HABITAT_CONDENSATION_NORMALIZER;
+    const [area,raw]=HABITAT_PROCEDURAL_WEATHER_MEANS[climate],w=heightWeights(h,h,1,raw);
+    const expected=area*w.reduce((sum,v,k)=>sum+v*HABITAT_PROCEDURAL_CHANNEL_MEANS[k],0)/HABITAT_PROCEDURAL_DENSITY_SCALE;
     for(const channels of [[0,0,0,0],[.1,.3,.6,1]]){
       const actual=run(envelope,.5,100000,climate,channels,h);
       assert.ok(Number.isFinite(actual)&&actual>=0);assert.ok(Math.abs(actual-expected)<1e-14);
@@ -309,13 +344,13 @@ test('resolved-weather shortcut retains directional coverage and the transition 
   const skip=densityShortcut(),run=condensationKernel(),channels=[.1,.3,.6,1];
   for(const footprint of [0,1949.999,1950,1950.001,5000,100000])for(const ray of [0,1950,1950.001,100000]){
     assert.equal(skip(0,footprint,ray),footprint<=1950&&ray<=1950);
-    assert.equal(skip(.01,footprint,ray),false,'cached positive coverage cannot be erased by its separate raw channel');
+    assert.equal(skip(.01,footprint,ray),false,'positive coverage cannot be erased by its separate raw channel');
   }
   for(let climate=0;climate<4;climate++){
     assert.equal(run(0,.8,1950,climate,channels),0);
     assert.ok(run(0,.8,1950.001,climate,channels)>0);
     assert.ok(run(0,.8,100000,climate,channels)>0);
-    assert.ok(run(.01,.5,0,climate,channels)>0,'positive interpolated coverage survives even below the raw threshold');
+    assert.ok(run(.01,.5,0,climate,channels)>0,'positive coverage survives even below the raw threshold');
   }
 });
 
@@ -392,7 +427,7 @@ test('height-conditioned support stays within the conservative shell and above t
     for(const h of [.54,bottom,top,1.8])assert.deepEqual(heightWeights(h*height,h*height,height,weather),[0,0,0,0]);
     for(let i=0;i<=2000;i++){
       const w=heightWeights(height*i/1000,height*i/1000,height,weather);
-      assert.ok(w.every(v=>Number.isFinite(v)&&v>=0&&v<=1));
+      assert.ok(w.every(v=>Number.isFinite(v)&&v>=0));assert.ok(w.reduce((sum,v)=>sum+v,0)/HABITAT_PROCEDURAL_DENSITY_SCALE<=1);
     }
   }
   assert.notEqual(base(.64),base(1),'the fixed weather still shifts condensation altitude');
@@ -406,7 +441,7 @@ test('analytic joint height weights match independent fine integration across al
     const reference=[0,0,0,0],n=32768;
     for(let i=0;i<n;i++){const w=referenceHeightWeights(a+(b-a)*(i+.5)/n);for(let k=0;k<4;k++)reference[k]+=w[k]/n;}
     for(let k=1;k<=4;k++){
-      const actual=average(a,b,k);assert.ok(Number.isFinite(actual)&&actual>=0&&actual<=1+1e-12);
+      const actual=average(a,b,k);assert.ok(Number.isFinite(actual)&&actual>=0&&actual<=HABITAT_PROCEDURAL_DENSITY_SCALE);
       assert.ok(Math.abs(actual-reference[k-1])<2e-8,`interval ${a},${b} channel ${k}`);
     }
     for(const weather of [.64,.8,1]){
@@ -416,12 +451,13 @@ test('analytic joint height weights match independent fine integration across al
   }
 });
 
-test('height primitives have constant tails and additive bounded column mass before linear mip averaging',()=>{
-  const primitive=kernel('habitatHeightWeightPrimitive'),average=kernel('habitatHeightWeightAverage'),full=[.25,.25,.24514,.08486];
+test('height primitives have constant tails and additive bounded column mass before footprint averaging',()=>{
+  const primitive=kernel('habitatHeightWeightPrimitive'),average=kernel('habitatHeightWeightAverage'),full=[0,0,0,0];
+  for(let i=0;i<65536;i++){const w=referenceHeightWeights((i+.5)/65536);for(let k=0;k<4;k++)full[k]+=w[k]/65536;}
   for(let k=1;k<=4;k++){
     assert.equal(primitive(-2,k),0);assert.equal(primitive(0,k),0);
     assert.equal(primitive(1,k),primitive(2,k));assert.equal(average(-2,-1,k),0);assert.equal(average(2,3,k),0);
-    assert.ok(Math.abs(primitive(1,k)-full[k-1])<1e-14);
+    assert.ok(Math.abs(primitive(1,k)-full[k-1])<2e-8);
     const split=average(-.2,.43,k)*.63+average(.43,1.3,k)*.87;
     assert.ok(Math.abs(split-average(-.2,1.3,k)*1.5)<1e-14);
   }
@@ -429,6 +465,8 @@ test('height primitives have constant tails and additive bounded column mass bef
   let reference=0;
   for(let i=0;i<65536;i++){const w=referenceHeightWeights((i+.5)/65536);reference+=w.reduce((sum,v,k)=>sum+v*channels[k],0)/65536;}
   assert.ok(Math.abs(total-reference)<1e-9);
+  const calibratedMass=full.reduce((sum,w,k)=>sum+w*HABITAT_PROCEDURAL_CHANNEL_MEANS[k],0);
+  assert.ok(calibratedMass>.08&&calibratedMass<.10,'the procedural calibration retains the full-layer optical mass');
 });
 
 test('long-cell weather filtering averages coverage after thresholding and preserves its area',()=>{
@@ -516,7 +554,7 @@ function solarColumnRule(){
     .replace('vec4 intervals;int count;','')
     .replace(/if\(!ringLatticeIntervals\([^;]+return 0\.;/,'')
     .replace(/vec3 probe=point\+uLight\*\(([^;]+)\);/,'float probeDistance=($1);')
-    .replace(/float density=habitatCloudDensity\([^;]+;/,'float density=densityAt(probeDistance);')
+    .replace(/float density=habitatCloudDensity\([^;]+;/,'float density=densityAt(probeDistance,stepSize);')
     .replace(/\bfloat\(([^)]+)\)/g,'($1)')
     .replace(/\b(?:float|int)\b/g,'let')
     .replaceAll('HABITAT_LIGHT_SAMPLES',String(shaderInteger('HABITAT_LIGHT_SAMPLES')));
@@ -544,6 +582,48 @@ test('view and reflected cloud lighting integrate bounded columns of the same de
   },extinction);
   assert.equal(queries.length,6);
   assert.ok(depth>4,'separated near and far lobes are both shadowed even when the old outer probe lay in clear air');
+});
+
+test('finite clump view density, solar extinction and ground shadow retain the same integrated column',()=>{
+  const source=functionBody('habitatCloudShadow');
+  const begin=source.indexOf('  float opticalDepth=');assert.ok(begin>=0);
+  const body=source.slice(begin)
+    .replace(/vec3 p=point\+uLight\*\(([^;]+)\);/,'float probeDistance=($1);')
+    .replace(/habitatCloudDensity\(p,uLight,footprint,stepSize\*uBodyRadius,shell,gap,height\)/,'densityAt(probeDistance,stepSize)')
+    .replace(/\bfloat\(([^)]+)\)/g,'($1)').replace(/\b(?:float|int)\b/g,'let')
+    .replaceAll('HABITAT_SHADOW_SAMPLES',String(shaderInteger('HABITAT_SHADOW_SAMPLES')));
+  const ground=Function('intervals','count','height','densityAt','habitatCloudExtinction','habitatOpticalOpacity',body);
+  const density=condensationKernel(),solar=solarColumnRule(),extinction=kernel('habitatCloudExtinction'),opacity=kernel('habitatOpticalOpacity');
+  const channels=[.01,.12,.4,.8],weather=.8,base=kernel('habitatCloudBase')(weather),length=1.10;
+  const intervals={x:base,y:base+length,z:0,w:0};
+  const average=(t,span)=>density(.7,weather,0,0,channels,t-span*.5,t+span*.5);
+  let mass=0;const count=65536;
+  for(let i=0;i<count;i++)mass+=average(base+(i+.5)*length/count,0)*length/count;
+  const expectedDepth=extinction(mass,1);
+  for(const samples of [shaderInteger('HABITAT_LIGHT_SAMPLES'),shaderInteger('HABITAT_REFLECTION_LIGHT_SAMPLES')]){
+    const actual=solar(intervals,1,1,samples,average,extinction);
+    assert.ok(Math.abs(actual-expectedDepth)<1e-7,'different solar partitions integrate the same point-density mass');
+  }
+  const shadow=ground(intervals,1,1,average,extinction,opacity);
+  assert.ok(Math.abs(shadow-opacity(expectedDepth,1))<1e-8);
+  assert.ok(shadow>0&&shadow<1,'the same finite mass casts a transmitting ground shadow');
+});
+
+test('cloud diffuse fill follows its existing solar column without another light query',()=>{
+  const source=functionBody('habitatCloudSource');
+  const start=source.indexOf('  float solarDepth='),end=source.indexOf('  // Incoming',start);
+  assert.ok(start>=0&&end>start);
+  const body=source.slice(start,end).replace(/habitatCloudSolarDepth\([^;]+\)/,'solarDepthQuery()')
+    .replace(/\bfloat\s+(\w+)/g,'let $1');
+  const run=Function('solarDepthQuery','exp','sqrt',`let ambient=1;${body}return {ambient,sunlight};`);
+  let previous=1;
+  for(const depth of [0,.01,.1,1,3,10,100]){
+    let queries=0;
+    const result=run(()=>{queries++;return depth;},Math.exp,Math.sqrt);
+    assert.equal(queries,1);assert.equal(result.sunlight,Math.exp(-depth));
+    assert.ok(result.ambient>0&&result.ambient<=previous,'thicker cores retain less positive diffuse fill');
+    previous=result.ambient;
+  }
 });
 
 test('relative HG lobes and their cloud mixture are positive and normalized over solid angle',()=>{
@@ -807,15 +887,12 @@ test('cloud pixel footprint is independent of integration-cell length',()=>{
   const density=condensationKernel();
   assert.equal(density(0,.8,a,0,[.1,.3,.6,1]),0,'resolved clear macro geography remains clear');
   assert.equal(footprint(.001,.0015,830000,.1,100,Math.max),100,'reflection starts with its actual surface footprint');
-  const billows=RING_HABITAT_AIR_GLSL.match(/vec4 habitatCloudBillows\([^)]*\)\{([\s\S]+?)return textureLod/)?.[1];
+  const billows=RING_HABITAT_AIR_GLSL.match(/vec4 habitatCloudBillows\([^)]*\)\{([\s\S]+?)\n\}/)?.[1];
   assert.ok(billows);
-  const mipCode=[...billows.matchAll(/float (bandwidth|lod)=([^;]+);/g)].map(([,name,value])=>`let ${name}=${value};`).join('');
-  const constants=name=>Number(RING_HABITAT_AIR_GLSL.match(new RegExp(`const float ${name}=([\\d.]+);`))?.[1]);
-  const lod=Function('footprint','rayFootprint','HABITAT_CLOUD_NOISE_PERIOD','HABITAT_CLOUD_NOISE_SIZE','max','log2',`${mipCode}return lod;`);
-  const tilePeriod=constants('HABITAT_CLOUD_NOISE_PERIOD'),tileSize=constants('HABITAT_CLOUD_NOISE_SIZE');
-  for(const pixel of [0,16,128,400,1000,10000]){
-    const short=lod(pixel,1,tilePeriod,tileSize,Math.max,Math.log2),long=lod(pixel,100000,tilePeriod,tileSize,Math.max,Math.log2);
-    assert.equal(short,long,'a long ray cell cannot erase transverse billows through an isotropic mip');
-    assert.ok(Number.isFinite(short)&&short>=0);
-  }
+  const filterCode=[...billows.matchAll(/(?:const )?float (lobeScale|octaveFade|detail)=([^;]+);/g)]
+    .map(([,name,value])=>`const ${name}=${value};`).join('');
+  const octaves=Function('footprint','smoothstep',`${filterCode}return [octaveFade,detail];`);
+  assert.deepEqual(octaves(0,smoothstep),[0,1]);
+  assert.deepEqual(octaves(250,smoothstep),[0,0],'unresolved erosion skips the finer octave');
+  assert.deepEqual(octaves(1000,smoothstep),[1,0],'unresolved billows skip both noise evaluations');
 });

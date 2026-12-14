@@ -1,6 +1,7 @@
+import {createNaturalRingGrains} from './natural-ring-grains.js';
 import {createScannedNaturalRingDebris} from './natural-ring-scanned.js';
 import * as THREE from 'three';
-import {NATURAL_RING,NATURAL_RING_PROTOTYPES,createNaturalRingQueryWorkspace} from '../natural-ring.js';
+import {NATURAL_RING,NATURAL_RING_SURFACE_LIGHT_GLSL,NATURAL_RING_PROTOTYPES,createNaturalRingQueryWorkspace} from '../natural-ring.js';
 const vertex=/* glsl */`
 in vec3 iRoot,iRow0,iRow1,iRow2;
 uniform mat3 uBodyToWorld,uViewRotation;
@@ -17,7 +18,8 @@ const fragment=/* glsl */`
 precision highp float;
 in vec3 vNormal,vPoint,vRelative;
 uniform vec3 uLight,uColor;
-uniform float uRadius;
+uniform float uRadius,uRingPhase;
+${NATURAL_RING_SURFACE_LIGHT_GLSL}
 out vec4 rockColor;
 #define gl_FragColor rockColor
 void main(){
@@ -26,8 +28,8 @@ void main(){
   if(fade<=threshold)discard;
   vec3 normal=normalize(vNormal);
   float sun=max(0.,dot(normal,uLight));
-  bool shadow=dot(vPoint,uLight)<0.&&length(cross(vPoint,uLight))<uRadius;
-  vec3 color=uColor*(.035+sun*(shadow ? .025 : 1.05));
+  float visibility=naturalRingSunTransmission(vPoint/uRadius);
+  vec3 color=uColor*(.035+sun*visibility*1.05);
   rockColor=vec4(color,1.);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
@@ -36,9 +38,16 @@ void main(){
  * No new textures, render targets, shadow pass or animated positions.
  */
 export function createNaturalRingDebris({field}={}){
-  if(field?.renderAssets)return createScannedNaturalRingDebris({field});
-  if(field&&field.prototypes!==NATURAL_RING_PROTOTYPES)throw new TypeError('Injected ring collision prototypes require matching render assets');
-  return createPrimitiveNaturalRingDebris({field});
+  if(field&&!field.renderAssets&&field.prototypes!==NATURAL_RING_PROTOTYPES)throw new TypeError('Injected ring collision prototypes require matching render assets');
+  const group=field?.renderAssets?createScannedNaturalRingDebris({field}):createPrimitiveNaturalRingDebris({field});
+  if(!field)return group;
+  const grains=createNaturalRingGrains({assets:field.renderAssets}),update=group.userData.update,clear=group.userData.clear,dispose=group.userData.dispose,snapshot=group.userData.snapshot;
+  group.add(grains);group.userData.grains=grains;
+  group.userData.update=frame=>{update(frame);grains.userData.update(frame);group.userData.stats.grainInstances=grains.userData.stats.instances;group.visible=group.visible||grains.visible;};
+  group.userData.clear=()=>{clear();grains.userData.clear();group.userData.stats.grainInstances=0;};
+  group.userData.snapshot=()=>({...snapshot(),grains:grains.userData.snapshot()});
+  group.userData.dispose=()=>{dispose();grains.userData.dispose();group.userData.stats.grainInstances=0;};
+  return group;
 }
 function createPrimitiveNaturalRingDebris({field}){
   const group=new THREE.Group();group.name='Natural ice-rock ring — STATIC_NO_ORBIT';group.visible=false;
@@ -49,7 +58,7 @@ function createPrimitiveNaturalRingDebris({field}){
   function allocate(){
     work=createNaturalRingQueryWorkspace(NATURAL_RING.visibleCapacity);
     uniforms={uBodyToWorld:{value:new THREE.Matrix3()},uViewRotation:{value:new THREE.Matrix3()},
-      uAnchor:{value:new THREE.Vector3()},uAnchorRelative:{value:new THREE.Vector3()},uLight:{value:new THREE.Vector3()},uRadius:{value:1}};
+      uAnchor:{value:new THREE.Vector3()},uAnchorRelative:{value:new THREE.Vector3()},uLight:{value:new THREE.Vector3()},uRadius:{value:1},uRingPhase:{value:0}};
     const colors=[0x777d83,0xb9c8cc,0x879397,0xd1d9d5];
     for(let type=0;type<4;type++){
       const prototype=NATURAL_RING_PROTOTYPES[type],positions=[],normals=[];
@@ -116,7 +125,7 @@ function createPrimitiveNaturalRingDebris({field}){
     // Subtract in double before float upload; near roots never cancel million-L GPU values.
     uniforms.uAnchorRelative.value.set(p[0]+f[0]*anchor[0]+f[1]*anchor[1]+f[2]*anchor[2],
       p[1]+f[3]*anchor[0]+f[4]*anchor[1]+f[5]*anchor[2],p[2]+f[6]*anchor[0]+f[7]*anchor[1]+f[8]*anchor[2]);
-    uniforms.uLight.value.fromArray(body.light);uniforms.uRadius.value=body.radius;
+    uniforms.uLight.value.fromArray(body.light).normalize();uniforms.uRadius.value=body.radius;uniforms.uRingPhase.value=body.phase;
     group.visible=stats.instances>0;
   };
   group.userData.snapshot=()=>({mode:stats.mode,...stats,records:work?work.results.map(r=>({id:r.id,prototype:r.prototype,position:r.position.slice(),localPosition:r.localPosition.slice(),frame:r.frame.slice()})):[]});

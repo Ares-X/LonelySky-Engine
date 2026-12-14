@@ -1,15 +1,149 @@
 # Generation and rendering API
 
+## Bounded ring structural profiles
+
+Exterior shoulder beams keep their existing logical catalogue part, envelope,
+index and attachment. Each beam owns exactly three frozen closed
+`annular-sector-slab` members in `part.sections`: two full-width flanges and a
+narrow central web. `solidDistance`, continuous `sweepSolid`, camera clearance
+and analytic primary/direct-light rays consume that same union. A profile is
+not its enclosing wall; the side channel remains traversable. Supports and
+continuous decks remain real solids and can bury the bottom flange: a complete
+exposed I silhouette is not guaranteed by the profile. This is finite geometry,
+not a structural stress or load simulation.
+
+The intact family remains 61 logical parts with 20 profiles, or 101 physical
+slabs; the observed broken ring has 57 logical parts with 18 profiles, or 93
+physical slabs. Other broken gaps can omit different beam pairs. The existing
+64 logical GPU slots and 2,048-byte two-row RGBA32F metadata texture stay fixed.
+A negative first metadata word identifies the bounded three-member profile;
+all positive lattice metadata keeps its existing meaning. No extra geometry,
+texture, uniform array, sampler or shadow pass is created. Each admitted
+profile requires up to three slab intersection tests instead of one, for both
+visible and shadow rays; unchanged storage is not a promise of unchanged GPU
+frame time.
+
+Sweep workspaces reserve roots for physical members on first use and reuse the
+grown Float64 buffer thereafter. Relative to the original monolithic envelopes,
+the 18-profile broken ring adds **36 KiB (36,864 bytes)** and the 20-profile intact
+ring adds **40 KiB (40,960 bytes)** per grown sweep workspace: two extra members
+per profile, 128 roots per member, eight bytes per root. Multiple collision
+owners each pay their own retained workspace cost; this is not a global once-only
+allocation. Workspace ownership/lifetime remains with the collision consumer;
+no new global cache or per-frame geometry/buffer construction is introduced.
+Renderer slots continue to own and dispose their metadata textures once; their
+surface/light consumers borrow the same packed texture.
+
+Inward-facing exterior profile surfaces use the existing engineering material.
+The original core's inward faces and canonical habitat terrain retain habitat
+shading. The engineering material's authored orange direct-light and reflection
+filters become neutral at the same input CIE luminance (2.54808 and .147971),
+without changing exposure or the body light direction. This affects the whole
+engineering shell, not only the chosen beam. Final pixel luminance and artistic
+quality are not implied by equal input light-vector luminance.
+
+## Finite habitat terrain shadows
+
+The habitat renderer borrows its current camera/body frame and prepared terrain
+for two 2048-square RG32F/depth maps (96 MiB). The near map fits visible close
+receivers in powers of two from 512 L; the minimum span retains 0.25 L texels.
+Its center snaps by span/16. Shape/light changes, tile motion or the footprint
+rotation guard refit it. Physical page BVHs are borrowed, and far meshes own one
+six-Float64 AABB per 64 faces, released on geometry retirement. Exact surviving
+Float32 triangles still determine the crop; bounds do not enlarge the span or
+alter physical terrain. `receiverScanMs`, triangle counts and
+`receiverIndexBytes` report this CPU work/storage rather than imply free updates.
+
+Triangle XYZ high words and face addresses keep their layout. Vertex W packs
+three signed 8-bit per-ULP residuals plus 1 (W=0 means no residual). Caster and
+camera-relative receiver paths subtract split origins before adding small
+coordinates; the transport is not exact at all grazing angles. Each terrain tap
+tests its own receiver plane and finite caster. Cross-face PCF uses an optical
+near-only depth error band bounded by one world texel diagonal, weighted by
+sqrt(1-(NdotL)^2) and tending to zero with resolution. It is not an exact
+curvature correction or a universal shadow-edge displacement bound: filter
+quantization and nearly coincident boundaries also matter. Far receives no
+added band; tree depth comparisons are unchanged. Distant coarse-map artifacts
+remain a limitation. No collision, field or seed changes are involved.
+
+## Canonical habitat cover sampling
+
+`createRingHabitatRegions` in `src/ring-habitat-regions.js` owns the prepared
+physical pages. `samplePreparedTop(body, siteIndex, x, y, point, normal,
+faceNormal, surfaceInfo)` reads a resident page and returns `false` when it is
+unprepared or outside the half-open chart domain. It does not build or pin a
+page. Successful reads update the existing cache's recency. Required
+`sampleTop` queries still throw `HaloTerrainUnavailable` for an unprepared page.
+Both methods write body-local point, interpolated smooth normal, physical face
+normal and face information to caller-owned outputs.
+
+`sampleCanonicalTop(field, x, y, point, normal, faceNormal, surfaceInfo,
+workspace)` evaluates the same canonical triangle without requiring a resident
+page. All three samplers accept `normal = null` to omit the smooth normal;
+point, face normal and face information remain identical. Cover first selects
+and classifies the actual winning surface, then requests its smooth normal only
+for eligible roots. Prepared pages and field fallback use the same placement
+and lighting values; density, range and rebuild cadence are unchanged.
+
+The caller-owned lattice workspace retains at most 4096 vertices. Positions can
+be upgraded to smooth normals on demand. Numeric payload is 57 bytes per slot
+(233,472 bytes at capacity), including one normal-readiness byte; field changes
+invalidate keys, and `clearRingHabitatLatticeWorkspace` releases the borrowed
+field reference and resets readiness. Cover owners clear it when releasing
+field leases. No global or per-field cache is added.
+
+Field nearest-shore queries traverse an immutable segment BVH with a field-owned
+32-integer scratch stack, preserving row parity, segment projection/`hypot`
+arithmetic and equal-distance nearest-point order; `accountedBytes` includes
+the BVH and scratch, and `segmentTests` counts actual segment projections.
+
+## Canonical habitat rivers
+
+`createRingHabitatField(recipe).sampleRiver(x, y, output)` returns whether a chart
+point is near an admitted D8 valley trunk. On success it writes normalized
+distance to the river, downstream progress in scene L and a unit chart tangent
+to `distance`, `progressL`, `tangentX` and `tangentY`. A distance of 1 marks
+the nominal bank. Marine sites use the upper catchments among the same
+mouth-connected curves that shape the bedrock. Dry and submerged sites return
+false.
+
+The regional renderer samples these fields on the existing 16L triangle lattice
+during view preparation and uploads attributes only for tiles with visible
+channels. Vegetation and groundcover exclude roots inside the same channel banks.
+Each strip shares the terrain's depth, shadows and optics and fades
+out at the edge of the near view. The shader uses `celestialTime` in seconds to
+advance visible crests in the direction of the trunk, with the visible
+triangle's slope controlling how much of that motion is applied. This is a
+terrain-bound optical effect. It provides no independent water volume, fluid
+dynamics, river colliders or water material maps.
+
+## Near habitat crown structure
+
+With a twig atlas, middle/high vegetation spends the former inner core's140/120
+triangles on35/30finite-thickness cutout twig envelopes. Every near foliage face
+uses the same photograph/alpha decision in visible and shadow passes; there is
+no unconditional opaque foliage filler. The complete twig rectangle is retained
+on both sides of each3Denvelope. Actual wood, roots, seeds, population, LOD and
+coverage decisions remain unchanged. This is decorative foliage, with no
+collision or growth model.
+
+The existing800/2000/7472triangle and static attribute-buffer budgets are retained;
+lowLOD and the no-atlas representation are unchanged. Internal opaque volume and
+projected coverage are intentionally not conserved: occlusion now comes from
+leaf clusters and their cutouts. Geometry is built lazily and remains owned and
+disposed by the vegetation instance; borrowed atlas textures remain caller-owned.
+Backlit darkness, thin/aliased needles and distant silhouettes remain appearance
+limitations. Removing the solid green leaf blocks is a local correction, not
+complete forest art acceptance.
+
 ## Filtered scenery appearance (0.7.1)
 
 Nebula appearance descriptors may supply `rimColor` independently of `colorA`
 and `colorB`. Invalid colors fall back to their profile; a dark-cloud profile
-still cannot gain emission. The shared noise tile is 64 cubed with mipmaps,
-and paired quadrature keeps the existing 16/32/48 view-sample budgets. Density
-and lighting are an appearance revision, while generated body addresses,
-volume bounds and per-seed offsets stay unchanged. The depth-composition API
-below remains supported. More detail does add GPU work; the sample budget is
-not a promise of unchanged render time.
+still cannot gain emission. Local cloud geometry, extinction and illumination use
+a continuous field with three seeded octaves and analytic footprint filtering.
+The depth-composition API below supplies the opaque-depth snapshot sampled by
+the volume. The low, auto and high view budgets are 32, 64 and 96 cells.
 
 ## Nebula depth composition (0.7)
 
@@ -169,6 +303,33 @@ texture and program. Quality levels retain 16/32/48 density integration samples.
   plus finite `skyBrightness`, `bandStrength`, and `starDensity` values. An
   explicit environment supersedes the legacy photographic sky texture path.
   Both groups expose idempotent `userData.dispose()`.
+- The optional trusted `skyContinuum` descriptor selects procedural directional
+  continuum in place of `bandStrength`. Supply `strength` in [0, 1], a
+  column-major world-to-region rotation `frame`, the observer's region-local
+  `origin` in parent radii, a noise `offset`, linear RGB `tint`, and
+  `shape` as [form, thickness, asymmetry, variation]. Integer forms 0–5
+  select a spiral ridge, barred spiral, split dust ridge, stellar halo, tidal
+  stream, or nursery rim. Thickness is positive, asymmetry and variation range
+  from 0 to 1. For a spiral disk, the optional pair `arms` gives the arm
+  count and inverse pitch in the logarithmic phase law. These align the
+  young stellar light and dust with the host’s arms at the observer.
+  Strength zero disables the contribution and the legacy band.
+  Omit the descriptor to use the legacy band. The renderer only copies data.
+- An optional trusted `distantSkyField` supplies the diffuse directional
+  population outside resolved hosts. Share it with
+  `directionalStars.userData.setDistantSkyField(field)`. The descriptor has
+  `blend` in [0, 1], a four-component `plane` with a world-space unit normal
+  and positive angular width, an orthogonal world-space unit direction with
+  island weighting in `facing`, and `style` containing strength, warm-tint
+  mix, phase in radians, and warp amount. Strength, tint mix and island
+  weighting range from 0 to 1. Both consumers copy values into existing uniforms.
+  Omit the field or give it zero `blend` to disable it.
+  Its optional `medium` uses the `starSea` shape and supplies procedural
+  directional detail to the sky and lens when `starSea` is absent. Reflection
+  curtains use asymmetric folds, absorbing columns and cavity walls attenuate
+  the unresolved light behind them, and tidal arcs, bridges and tails concentrate
+  the existing distant star glints. The medium uses procedural grain and shares
+  the existing sky rendering pass.
 - The environment may include a trusted `starSea` descriptor: `weights` is six
   finite nonnegative blend weights (all zero disables the layer), `frame` is a
   nine-number column-major rotation matrix mapping sky directions to the sea's
@@ -243,6 +404,19 @@ other grid sizes and legacy calls retain their existing per-sample fading and
 are not subject to a new 108-descriptor limit. Direct
 `createGalaxyHaze({structures: true})` calls also retain their previous path.
 
+For an ordinary V3 parent galaxy, `describeGalaxyAppearance(descriptor).portrait`
+describes a seeded stellar association. To render it, attach that value as
+`portrait` on the renderer's copy of the descriptor. Its `anchor` and cell
+centers are in the galaxy's local XYZ frame, in units of the parent radius;
+each cell has a unit major axis and major/minor standard deviations.
+`sampleGalaxy` then distributes a fraction of the existing point budget along
+the association, including compact subclusters with coherent stellar tint.
+Only its brightest members get a wider stellar point-spread function. The same cells contribute a clipped diffuse column in the
+existing haze draw. Old shells and tidal streams emphasize resolved stars;
+only the disk ridge and nursery use the patchy, three-dimensional gas field. These are visual approximations with no
+new celestial bodies, gravity or collisions. Omitting the descriptor's
+`portrait` retains the original stellar sample and emission.
+
 Galaxy emission uses 16/32/48 bounded disk samples for low/auto/high quality.
 The smooth core is integrated separately with samples concentrated around the
 closest point of the ray. Dust uses mip filtering; analytic spiral arms are
@@ -299,8 +473,10 @@ IEEE-754 precision limits; choose an epoch near the simulation time.
 
 `evaluateBodyState(body, timeSeconds)` adds the fixed `body.position` focus to
 an optional `body.orbit`. Static descriptors return detached positions and zero
-velocity/acceleration/bound. Orbital descriptors preserve the relative orbital
-fields. Applications must use this same sampled state for their moving visuals;
+velocity/acceleration/bound. Supply `body.orbit.parentOrbit` for a body orbiting a
+moving planet. The two ellipses share axes and a clock. State vectors and their
+acceleration bounds add, while radius and anomalies remain parent-relative.
+`orbitExtent(orbit)` returns the summed apoapsis distances from the static anchor. Applications must use this same sampled state for their moving visuals;
 the stock `createUniverseView` does not animate custom orbital providers.
 
 Gravity `sample(index, position, timeSeconds = 0)` samples current orbital poses.
@@ -473,6 +649,15 @@ texture bytes or a measurement of driver-allocated GPU memory. Sampling also
 briefly creates one component-index byte per point; the renderer does not retain
 that auxiliary array. Disposal clears the live payload statistic.
 
+For `createGalaxyHaze({structures: true})`, procedural nebula descriptors without
+a `medium` use a separate finite absorption/emission approximation. Their
+96-cell periodic lattice corners are evaluated from the world seed in the shader.
+Descriptor seeds choose fixed domains and phases. Each view ray uses at most 128 nodes on a fixed
+complete-hull grid. Support boxes only skip empty cells; entering another box
+does not redistribute samples. The density gradient includes domain warping and
+erosion. This path is an artistic optical model, not a fluid solver, and is
+independent of the galactic-medium star capacity and the standalone nebula API.
+
 These are artist-defined emission/extinction measures, not mass, an observed
 star catalogue, fluid evolution or N-body physics. Grid quadrature, trilinear
 reconstruction, half-float upload and radiative-transfer integration each have
@@ -488,6 +673,23 @@ solvers. Callers can supply a prepared closed fine-mesh catalogue. Game assets,
 URLs, image decoding and publisher licences remain application responsibilities.
 The optional Three adapters borrow that catalogue and own their instance
 buffers/material wrappers; the catalogue must outlive the field and renderer.
+
+Natural-ring grains add a procedural ice-joint material normal in grain-local
+physical coordinates (2.6/3.7/5.1 scene-unit bands). Pixel derivatives filter
+unresolved bands; the combined slope is bounded below 0.65 before projection.
+This is authored surface relief, not displacement or fractured-ice physics.
+It adds one vec3 varying and scalar shader work, with no texture, geometry,
+population or optical-area changes. GPU cost remains device dependent.
+
+Near-ring views use authored projected coverage for the unresolved medium past
+`NATURAL_RING_GRAIN_LOD.fadeEnd`. Distance to the finite annular slab blends this
+rule across the existing grain handoff. Near transfer stays intact; far color
+and opacity use the same positive view-normal weight. Density, geometry,
+collision, population, Sun transfer and ray endpoints stay unchanged. This
+changes angular display extinction, not physical mass or coverage. CPU
+`naturalRingTransfer` still reports the unmodified volumetric transfer; this
+observer rule belongs to GLSL. It adds scalar partition arithmetic and one
+exponential per active cell, with no extra texture, geometry or frame allocation.
 
 Both fields expose complete bounds queries with caller-owned reusable
 workspaces. Exceeding the declared cell/result budget throws `SolidQueryFailure`;
@@ -520,6 +722,13 @@ temperature or evolve a fluid. Photo mode replaces the legacy spherical image
 modulation; omitting it retains the procedural material. Mirror tiling and
 projection blends can soften or repeat detail. The engine never disposes the
 borrowed image, and its caller must retain that image until scene retirement.
+
+Macro stellar giants add body-fixed photospheric forms above the granulation
+scale. Warm giants show broad convective lanes and concentrated dark regions.
+Blue-white giants show narrower sheared bands. Seeded prominence ribbons use
+the descriptor's existing axes and radii, and their emissive contribution ends
+at the opaque photosphere or nearer scene depth. These layers model visual
+appearance and share the existing opaque sphere and optical overlay passes.
 
 The optional rocky contact-shadow owner uses one 2048-square depth/R8 target
 (20 MiB), an 8-unit texel and a bounded coverage region. It does not provide

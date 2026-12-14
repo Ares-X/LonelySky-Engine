@@ -1,10 +1,13 @@
 import * as THREE from 'three';
 import {hashSeed} from '../random.js';
+import {RING_HABITAT_RIVER_BANK_DISTANCE} from '../ring-habitat-field.js';
 import {RING_HABITAT_ROCK_SLOPE_START,RING_HABITAT_MEADOW_PALETTES} from './ring-habitat-surface.js';
 import {sampleRingHabitatTop as sampleTop} from '../ring-habitat-sampling.js';
+import {createRingHabitatLatticeWorkspace,clearRingHabitatLatticeWorkspace,sampleCanonicalTop} from '../ring-habitat-regions.js';
 import {RING_HABITAT_SHADOW_GLSL,createRingHabitatShadowUniforms} from './ring-habitat-shadow-receiver.js';
 
 const CAPACITY=8192,PITCH=4,TILE_CELLS=4,RANGE=180,TAU=Math.PI*2;
+export const RING_HABITAT_GROUNDCOVER_PREPARE_RADIUS_L=RANGE+TILE_CELLS*PITCH;
 const VERTEX=/* glsl */`
 in vec3 iRoot,iGroundNormal;
 in vec3 iShape;
@@ -75,34 +78,54 @@ function createGeometry(){
  * Borrows the tree shadow receiver only; microgeometry casts no extra shadows.
  * Terrain and recipe data are immutable snapshots, replaced by their owner.
  */
-export function createRingHabitatGroundcover({shadowUniforms}={}){
+export function createRingHabitatGroundcover({shadowUniforms,terrainRegistry=null}={}){
   const group=new THREE.Group();group.name='ring-habitat-groundcover';group.visible=false;
   const frame=new THREE.Matrix3(),cameraLocal=new THREE.Vector3();
   const point=new THREE.Vector3(),normal=new THREE.Vector3(),face=new THREE.Vector3();
   const bestPoint=new THREE.Vector3(),bestNormal=new THREE.Vector3(),bestFace=new THREE.Vector3();
-  const info={rockCoverage:0},active=new Uint8Array(32),stats={rebuilds:0,instances:0};
+  const river={distance:0,progressL:0,tangentX:0,tangentY:0};
+  const info={rockCoverage:0},active=new Uint8Array(32),fieldActive=new Uint8Array(32),fieldLeases=new Array(32).fill(null),stats={rebuilds:0,instances:0};
   const uniforms={...(shadowUniforms??createRingHabitatShadowUniforms()),uBodyToWorld:{value:new THREE.Matrix3()},uViewRotation:{value:new THREE.Matrix3()},uBodyCenter:{value:new THREE.Vector3()},uCameraLocal:{value:cameraLocal},uLight:{value:new THREE.Vector3()},uPixelAngle:{value:0},uGrassLow:{value:new THREE.Vector3()},uGrassHigh:{value:new THREE.Vector3()}};
   let mesh=null,disposed=false,lastGroups=null,lastId,lastPhase,lastInner,lastDensity,lastCeiling,lastTileX,lastTileY;
+  let lastTerrainRevision,retainedFields=0,latticeWork=null;
   group.userData.stats=stats;group.userData.mesh=null;group.userData.cameraLocal=cameraLocal;
-  function clear(){group.visible=false;stats.instances=0;if(mesh)mesh.geometry.instanceCount=0;lastGroups=null;}
+  function releaseFields(){if(!retainedFields)return;clearRingHabitatLatticeWorkspace(latticeWork);for(let i=0;i<fieldLeases.length;i++){const lease=fieldLeases[i];if(lease){lease.release();fieldLeases[i]=null;}}retainedFields=0;}
+  function clear(){releaseFields();group.visible=false;stats.instances=0;if(mesh)mesh.geometry.instanceCount=0;lastGroups=null;}
   group.userData.clear=clear;
   group.userData.update=({body=null,camera,viewportHeight,pixelRatio=1,climate=0})=>{
     if(disposed)return;
     const palette=RING_HABITAT_MEADOW_PALETTES[climate];
     uniforms.uGrassLow.value.fromArray(palette.low);uniforms.uGrassHigh.value.fromArray(palette.high);
-    const groups=body?.kind==='ring'?body.shape.terrainGroups:null,ecology=body?.habitat?.ecology;
+    const canonicalTerrain=Boolean(body?.kind==='ring'&&body.habitat?.terrainRecipes?.length);
+    const groups=body?.kind==='ring'?(canonicalTerrain?body.habitat.terrainRecipes:body.shape.terrainGroups):null,ecology=body?.habitat?.ecology;
     if(!groups?.length||!ecology||(body.visibility??1)<=0){clear();return;}
     const inner=body.shape.parts[0].innerRadius;
     frame.fromArray(body.frame);cameraLocal.fromArray(body.center).negate().applyMatrix3(frame);
     const radial=Math.hypot(cameraLocal.x,cameraLocal.z);
     if(Math.abs(inner-radial)>=3500){clear();return;}
+    if(canonicalTerrain&&!terrainRegistry){clear();throw new TypeError('Canonical Halo groundcover requires its terrain registry');}
+    if(canonicalTerrain&&!latticeWork)latticeWork=createRingHabitatLatticeWorkspace();
     const columns=Math.max(1,Math.round(TAU*inner/PITCH)),spacing=TAU*inner/columns;
     const tileX=Math.floor((Math.atan2(cameraLocal.z,cameraLocal.x)/TAU+.5)*columns/TILE_CELLS),tileY=Math.floor(cameraLocal.y/PITCH/TILE_CELLS);
-    if(groups!==lastGroups||body.id!==lastId||body.phase!==lastPhase||inner!==lastInner||ecology.treeDensity!==lastDensity||ecology.forestCeiling!==lastCeiling||tileX!==lastTileX||tileY!==lastTileY){
+    const terrainRevision=canonicalTerrain?terrainRegistry.revision:undefined;
+    if(groups!==lastGroups||body.id!==lastId||body.phase!==lastPhase||inner!==lastInner||ecology.treeDensity!==lastDensity||ecology.forestCeiling!==lastCeiling||tileX!==lastTileX||tileY!==lastTileY||terrainRevision!==lastTerrainRevision){
+      try{
       if(groups.length>active.length)throw new RangeError('Near groundcover supports the catalogue maximum of 32 terrain patches');
-      let activeCount=0;
+      const metadataChanged=groups!==lastGroups||body.id!==lastId||body.phase!==lastPhase||terrainRevision!==lastTerrainRevision;
+      if(metadataChanged)releaseFields();
+      let activeCount=0;fieldActive.fill(0);
       for(let i=0;i<groups.length;i++){
-        const p=groups[i];if(p.topGrid&&Math.hypot(cameraLocal.x-p.center[0],cameraLocal.y-p.center[1],cameraLocal.z-p.center[2])<=p.radius+RANGE+3500)active[activeCount++]=i;
+        const p=groups[i];
+        if(canonicalTerrain){
+          const angle=Math.atan2(cameraLocal.z,cameraLocal.x),phi=angle+Math.round(((p.minAngle+p.maxAngle)*.5-angle)/TAU)*TAU;
+          const dx=Math.max(p.minAngle-phi,0,phi-p.maxAngle)*p.innerRadius,dy=Math.max(p.minY-cameraLocal.y,0,cameraLocal.y-p.maxY);
+          if(Math.hypot(dx,dy)>RING_HABITAT_GROUNDCOVER_PREPARE_RADIUS_L)continue;
+          active[activeCount++]=i;fieldActive[i]=1;
+        }else if(p.topGrid&&Math.hypot(cameraLocal.x-p.center[0],cameraLocal.y-p.center[1],cameraLocal.z-p.center[2])<=p.radius+RANGE+3500)active[activeCount++]=i;
+      }
+      for(let i=0;i<fieldLeases.length;i++){
+        if(!fieldActive[i]&&fieldLeases[i]){fieldLeases[i].release();fieldLeases[i]=null;retainedFields--;}
+        else if(fieldActive[i]&&!fieldLeases[i]){fieldLeases[i]=terrainRegistry.acquireField(body,groups[i].siteIndex);retainedFields++;}
       }
       if(!mesh){
         mesh=new THREE.Mesh(createGeometry(),new THREE.ShaderMaterial({glslVersion:THREE.GLSL3,uniforms,vertexShader:VERTEX,fragmentShader:FRAGMENT,side:THREE.DoubleSide}));
@@ -118,28 +141,42 @@ export function createRingHabitatGroundcover({shadowUniforms}={}){
         const cx=column+.5+(cellHash(wrapped,row,seed,53)-.5)*.9,cy=row+.5+(cellHash(wrapped,row,seed,79)-.5)*.9;
         if(((cx-centerColumn)*spacing)**2+((cy-centerRow)*PITCH)**2>RANGE*RANGE)continue;
         const angle=cx/columns*TAU-Math.PI,axis=cy*PITCH;
-        let bestRadius=Infinity,rock=0;
+        let bestRadius=Infinity,rock=0,bestIndex=-1,bestX=0,bestY=0;
         for(let i=0;i<activeCount;i++){
-          if(!sampleTop(groups[active[i]],angle,axis,point,normal,face,info))continue;
+          const patch=groups[active[i]];let sampled,sampleX=0,sampleY=0;
+          if(canonicalTerrain){
+            const phi=angle+Math.round(((patch.minAngle+patch.maxAngle)*.5-angle)/TAU)*TAU;
+            sampleX=(phi-patch.minAngle)*patch.innerRadius;sampleY=axis-patch.minY;
+            sampled=terrainRegistry.samplePreparedTop(body,patch.siteIndex,sampleX,sampleY,point,null,face,info)
+              ||sampleCanonicalTop(fieldLeases[active[i]].field,sampleX,sampleY,point,null,face,info,latticeWork);
+          }else sampled=sampleTop(patch,angle,axis,point,normal,face,info);
+          if(!sampled)continue;
           const r=Math.hypot(point.x,point.z);
-          if(r<bestRadius){bestRadius=r;bestPoint.copy(point);bestNormal.copy(normal);bestFace.copy(face);rock=info.rockCoverage;}
+          if(r<bestRadius){bestRadius=r;bestPoint.copy(point);if(!canonicalTerrain)bestNormal.copy(normal);bestFace.copy(face);rock=info.rockCoverage;bestIndex=active[i];bestX=sampleX;bestY=sampleY;}
         }
         if(bestRadius===Infinity)continue;
         const altitude=inner-bestRadius,upright=-(bestFace.x*bestPoint.x+bestFace.z*bestPoint.z)/bestRadius;
+        if(altitude<=12||altitude>=ecology.forestCeiling||upright<.90||rock>.02)continue;
+        if(canonicalTerrain){
+          const field=fieldLeases[bestIndex].field,patch=groups[bestIndex];
+          if(field.sampleRiver?.(bestX,bestY,river)&&river.distance<RING_HABITAT_RIVER_BANK_DISTANCE)continue;
+          if(!terrainRegistry.samplePreparedTop(body,patch.siteIndex,bestX,bestY,bestPoint,bestNormal,bestFace,info))sampleCanonicalTop(field,bestX,bestY,bestPoint,bestNormal,bestFace,info,latticeWork);
+        }
         // Material exposure consumes the interpolated lighting normal, while
         // the retained triangle normal independently owns physical standing.
         const materialUpright=Math.max(0,Math.min(1,-(bestNormal.x*bestPoint.x+bestNormal.z*bestPoint.z)/bestRadius));
         const steepness=Math.sqrt(Math.max(0,1-materialUpright*materialUpright))/Math.max(materialUpright,.08);
-        if(altitude<=12||altitude>=ecology.forestCeiling||upright<.90||steepness>=RING_HABITAT_ROCK_SLOPE_START||rock>.02)continue;
+        if(steepness>=RING_HABITAT_ROCK_SLOPE_START)continue;
         const at=count*3;bestPoint.toArray(roots,at);bestNormal.toArray(normals,at);
         shapes[at]=.35+.85*cellHash(wrapped,row,seed,97);shapes[at+1]=TAU*cellHash(wrapped,row,seed,127);shapes[at+2]=cellHash(wrapped,row,seed,151);
         if(++count===CAPACITY)break candidates;
       }
       geometry.instanceCount=count;stats.instances=count;stats.rebuilds++;
       geometry.attributes.iRoot.needsUpdate=true;geometry.attributes.iGroundNormal.needsUpdate=true;geometry.attributes.iShape.needsUpdate=true;
-      lastGroups=groups;lastId=body.id;lastPhase=body.phase;lastInner=inner;lastDensity=ecology.treeDensity;lastCeiling=ecology.forestCeiling;lastTileX=tileX;lastTileY=tileY;
+      lastGroups=groups;lastId=body.id;lastPhase=body.phase;lastInner=inner;lastDensity=ecology.treeDensity;lastCeiling=ecology.forestCeiling;lastTileX=tileX;lastTileY=tileY;lastTerrainRevision=terrainRevision;
+      }catch(cause){clear();throw cause;}
     }
-    if(!stats.instances){group.visible=false;return;}
+    if(!stats.instances){releaseFields();group.visible=false;return;}
     camera.updateWorldMatrix(true,false);
     uniforms.uBodyToWorld.value.copy(frame).transpose();uniforms.uBodyCenter.value.fromArray(body.center);
     uniforms.uViewRotation.value.setFromMatrix4(camera.matrixWorldInverse);uniforms.uLight.value.fromArray(body.light).normalize();
@@ -147,7 +184,7 @@ export function createRingHabitatGroundcover({shadowUniforms}={}){
   };
   group.userData.dispose=()=>{
     if(disposed)return;disposed=true;clear();
-    if(mesh){mesh.geometry.dispose();mesh.material.dispose();group.clear();mesh=null;group.userData.mesh=null;}
+    if(mesh){mesh.geometry.dispose();mesh.material.dispose();group.clear();mesh=null;group.userData.mesh=null;}terrainRegistry=null;latticeWork=null;
   };
   return group;
 }

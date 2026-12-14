@@ -217,7 +217,7 @@ API's `starBufferBytes` definition when accounting for the additional point data
 
 The optional Three.js entry exports `createCosmicBodies({surfaceTexture,
 cloudTexture, cloudColorMean, stellarTexture})`. Its group has `userData.update({bodies, camera,
-viewportHeight, pixelRatio})` and `userData.dispose()`. Each input supplies
+viewportHeight, pixelRatio, celestialTime, gasWeatherTime})` and `userData.dispose()`. Each input supplies
 `id`, `kind` (`ring`, `gas-giant`, `dark-world`, `stellar-giant`, or `moon`),
 `radius`, world-to-local orthonormal `frame`, camera-relative **physical** `center`,
 local light direction, linear tint, phase and `shape`. Shapes use the exact
@@ -230,7 +230,24 @@ The host samples orbital descriptors at its simulation time before updating
 moving moon surfaces. Rotating a moon's local frame towards its parent can keep
 its material phase tidally locked without changing the sphere's collision.
 
-For gas surfaces, a supplied cloud map owns the macro belts and vortices; the
+Gas giants without an explicit cloud map derive belt geometry, cloud palettes
+and vortex dimensions from their full body identity and seed or phase. Opposing
+jets carry the cloud filaments in longitude. Vortex centres travel with the local
+jet and their clouds circulate around the moving centre. The opaque surface and
+optical volume use the same weather coordinates. Close cloud extinction and
+solar shadows share the same body-local, advected density field. This visual
+model uses prescribed jet speeds, periodic vortex motion, and a bounded optical
+shell.
+
+`gasWeatherTime` defaults to `celestialTime` and is expressed in seconds. The
+host can supply a held value during reduced motion or replay a captured phase.
+Procedural gas compiles without a gas texture sampler and generates its fields
+in the shaders. The released opt-in `cloudTexture` and `cloudColorMean` options
+retain the separate borrowed-map variant for hosts that supply a cloud map.
+The signed simplex implementation carries its full MIT notice under `licenses/`.
+Runtime packagers must retain that directory along with the engine NOTICE.
+
+For gas surfaces, an explicitly supplied cloud map owns the macro belts and vortices; the
 procedural palette contributes only its fixed tint-dependent mean. The host may
 provide `cloudColorMean: [r,g,b]`, three finite positive linear values measuring
 the map's spherical-area mean **after** the existing `.48` multiplier and
@@ -265,8 +282,10 @@ follow physical terrain height; the old-gold theme keeps its dry deck. Borrowed
 rock/ground scans use CPU-reduced tile phases and short ray-hit offsets, retaining
 body-fixed texture coordinates near large bodies. `setCosmicBody` derives these
 phases from the physical camera-relative center and frame supplied by the host.
-Inner-ring cloud density uses a single height-conditioned four-knot shape;
-its optical approximation and finite calibration limits are recorded in physics.
+Inner-ring cloud density is evaluated from body-fixed weather and two bounded
+noise octaves. Pass `celestialTime` in seconds to animate the shared wind used
+by the view, the solar column and ground shadows. Omit it to hold phase zero.
+See the physics notes for the optical approximation and its sampling limits.
 The gas atmosphere
 keeps eight density samples and integrates each cell's lit portion across the
 planet shadow, avoiding discrete shadow bands. This remains an approximate

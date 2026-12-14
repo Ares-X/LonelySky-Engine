@@ -27,6 +27,8 @@ function writeMoveResult(out, position, velocity, contact, distance, corrected, 
   else if ('failure' in out) delete out.failure;
   return out;
 }
+// Detached element trees for provider caches and public contact snapshots.
+const copyOrbit = orbit => orbit.parentOrbit ? {...orbit, parentOrbit:{...orbit.parentOrbit}} : {...orbit};
 const distanceTo = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 const vector = v => Array.isArray(v) && v.length === 3
   && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2]);
@@ -37,6 +39,7 @@ class RecoveryFailure extends RangeError {
 
 /** Default exclusion envelope around a sphere, in caller-defined world units. */
 export function safeRadius(type, radius) {
+  if (type === 'asteroid') return radius;
   if (type === 'black-hole') return radius * 3 + 100;
   if (type === 'star') return radius * 1.6 + 80;
   return radius + Math.max(40, radius * .025);
@@ -119,18 +122,21 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     if (!Number.isFinite(radius) || radius < 0) throw new RangeError('shipRadius must be finite and nonnegative');
     if (Object.is(radius, shipRadius)) return;
     shipRadius = radius;
-    // Macro sphere clearances and candidate bounds both depend on this radius.
+    // Asteroid and macro sphere clearances both depend on the hull.
     macroCache.clear(); neighborhoodIndex = null; sources = [];
   }
   if (!Number.isInteger(solidSweepBudget) || solidSweepBudget < 1) throw new RangeError('solidSweepBudget must be a positive integer');
-  const solidQueryWorkspace=world?.createSolidQueryWorkspace?.();
+  if (!Number.isFinite(shipRadius) || shipRadius < 0) throw new RangeError('shipRadius must be finite and nonnegative');
+  let solidQueryWorkspace,disposed=false;
   const queryProgress={position:[0,0,0],velocity:[0,0,0],distance:0,timeSeconds:0,verified:false};
   function rememberQuerySafe(position,velocity,distance,timeSeconds){copyVector(queryProgress.position,position);copyVector(queryProgress.velocity,velocity);queryProgress.distance=distance;queryProgress.timeSeconds=timeSeconds;queryProgress.verified=true;}
-  const solidWork = createSolidWorkspace(), solidBounds = { min: [0, 0, 0], max: [0, 0, 0] };
+  let solidWork = createSolidWorkspace();
+  const solidBounds = { min: [0, 0, 0], max: [0, 0, 0] };
   const solidDistanceOut = { distance: 0, normal: [0, 0, 0], feature: '', part: -1 };
   const solidOptions = { maxIterations: solidSweepBudget }, zeroSurface = [0, 0, 0];
   function solids(index, start, end = start) {
     if (!solidProvider) return null;
+    if(solidQueryWorkspace===undefined)solidQueryWorkspace=world?.createSolidQueryWorkspace?.();
     for (let axis = 0; axis < 3; axis++) {
       solidBounds.min[axis] = Math.min(start[axis], end[axis]) - shipRadius;
       solidBounds.max[axis] = Math.max(start[axis], end[axis]) + shipRadius;
@@ -177,12 +183,11 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       failure: { code, message: code === 'solid-root-precision' ? 'Solid collision could not establish a precise safe contact' : 'Solid collision work budget exhausted; motion stopped at a verified safe pose',
         cause: new RangeError(code), timeSeconds, failedTimeSeconds: timeSeconds, safeAtStart: true, contacts: [] } };
   }
-  const cache = new Map(), macroCache = new Map(), sampledSources = new WeakMap();
+  const cache = new Map(), macroCache = new Map();let sampledSources = new WeakMap();
   const bodyBounds = { min: [0, 0, 0], max: [0, 0, 0] };
   let neighborhoodIndex = null, sources = [], revision = world?.revision;
   let sampledNeighborhood = null, sampledMargins = [], neighborhoodMoving = false, centeredFrame;
   const newState = () => ({ position: [0, 0, 0], velocity: [0, 0, 0], acceleration: [0, 0, 0] });
-  setShipRadius(shipRadius);
   function refresh() {
     if (revision === world?.revision) return;
     revision = world?.revision; cache.clear(); macroCache.clear(); neighborhoodIndex = null; sources = [];
@@ -193,7 +198,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       const descriptor = { id: body.id, name: body.name,
         type: body.type ?? 'planet', sectorIndex: index, radius: body.radius,
         clearance: bodyCollisionRadius(body, body.type), position: [...body.position],
-        ...(body.orbit == null ? {} : { orbit: { ...body.orbit } }) };
+        ...(body.orbit == null ? {} : { orbit: copyOrbit(body.orbit) }) };
       return { body: descriptor, sample: createBodyStateSampler(descriptor) };
     });
     cache.set(index, bodies);
@@ -217,7 +222,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       ids.add(body.id);
       const descriptor = { id: body.id, name: body.name, type: body.type ?? 'planet', sectorIndex: index,
         radius: body.radius, clearance: body.radius + shipRadius, position: [...body.position],
-        ...(body.orbit == null ? {} : { orbit: { ...body.orbit } }) };
+        ...(body.orbit == null ? {} : { orbit: copyOrbit(body.orbit) }) };
       bodies.push({ body: descriptor, sample: createBodyStateSampler(descriptor) });
     }
     macroCache.set(index, bodies);
@@ -241,7 +246,10 @@ export function createCollisionWorld({ world, sector = world && (index => world.
         const cellIndex = encodeCell({ x: wrap(origin.x + x), y: wrap(origin.y + y), z: wrap(origin.z + z) });
         for (const entry of descriptors(cellIndex)) {
           if (macroIds?.has(entry.body.id)) continue;
-          sources.push({ ...entry, offset: [x * CELL_SIZE, y * CELL_SIZE, z * CELL_SIZE],
+          const body = entry.body.type === 'asteroid'
+            ? { ...entry.body, clearance: entry.body.clearance + shipRadius }
+            : entry.body;
+          sources.push({ body, sample: entry.sample, offset: [x * CELL_SIZE, y * CELL_SIZE, z * CELL_SIZE],
             begin: newState(), finish: newState(), actual: newState(), chordVelocity: [0, 0, 0],
             chordTime: undefined, chordDuration: undefined, chordTimeScale: undefined });
           if (entry.body.orbit) neighborhoodMoving = true;
@@ -335,7 +343,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
   }
   const contactFor = (body, normal, offset) => ({ ...body,
     normal: [...normal], velocity: [...body.velocity],
-    ...(body.orbit ? { orbit: { ...body.orbit } } : {}),
+    ...(body.orbit ? { orbit: copyOrbit(body.orbit) } : {}),
     position: body.position.map((n, i) => n + offset[i]) });
 
   function recoverSpheres(sectorIndex, initialPosition, initialVelocity, timeSeconds = 0, marginSpan = 0, timeScale = 1, out = createMoveResult()) {
@@ -482,7 +490,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     return result;
   }
 
-  function moveStatic(sectorIndex, timeSeconds, timeScale, safe, out) {
+  function moveStatic(sectorIndex, timeSeconds, timeScale, safe, out,stopAtContact=false) {
     let position = copyVector(out.position, safe.position), velocity = copyVector(out.velocity, safe.velocity), contact = safe.contact;
     // Recovery is a pose correction, not a segment flown toward the old end.
     let remaining = remainingMotion, distance = 0, corrected = safe.corrected;
@@ -537,6 +545,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
       velocity = hit?.orbit && timeScale !== 0 ? removeInward(subtract(velocity, hit.velocity), normal)
         .map((n, i) => n + hit.velocity[i]) : constrained(velocity, normals);
       contact = solidHit ?? contactFor(hit, normal, view.offset); corrected = true;
+      if(stopAtContact)return writeMoveResult(out,position,velocity,publicContact(contact),distance,true);
     }
     // The event bound also bounds exceptional caller-supplied long sweeps.
     // Unprocessed motion is discarded, never teleported past unchecked cells.
@@ -573,7 +582,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
   }
   // Caller owns out; its vectors remain stable until that caller writes it again.
   // Contacts/failures are independent event snapshots, not solver workspace.
-  function moveIntoUnchecked(sectorIndex, start, end, initialVelocity, { timeSeconds = 0, deltaTime = 0, timeScale = 1 } = {}, out) {
+  function moveIntoUnchecked(sectorIndex, start, end, initialVelocity, { timeSeconds = 0, deltaTime = 0, timeScale = 1,stopAtContact=false } = {}, out) {
     if (!vector(end)) throw new TypeError('Collision endpoint must be a finite three-dimensional vector');
     if (!Number.isFinite(timeSeconds) || !Number.isFinite(deltaTime)) throw new TypeError('Collision times must be finite');
     validateTimeScale(timeScale);
@@ -592,7 +601,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     }
     rememberQuerySafe(safe.position,safe.velocity,0,timeSeconds);
     for (let axis = 0; axis < 3; axis++) remainingMotion[axis] = end[axis] - start[axis];
-    if (!deltaTime || timeScale === 0) return moveStatic(sectorIndex, timeSeconds, timeScale, safe, out);
+    if (!deltaTime || timeScale === 0) return moveStatic(sectorIndex, timeSeconds, timeScale, safe, out,stopAtContact);
     const reach = length(remainingMotion), view = frame(sectorIndex, safe.position);
     // Static contact only shortens the remaining motion. If its entire possible
     // travel ball stays in this cell and all 27 anchor cells are static, reuse
@@ -601,7 +610,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
     if (Math.abs(safe.position[0] - view.offset[0]) + reach < CELL_SIZE / 2
       && Math.abs(safe.position[1] - view.offset[1]) + reach < CELL_SIZE / 2
       && Math.abs(safe.position[2] - view.offset[2]) + reach < CELL_SIZE / 2 && !neighborhoodMoving) {
-      return moveStatic(sectorIndex, timeSeconds, timeScale, safe, out);
+      return moveStatic(sectorIndex, timeSeconds, timeScale, safe, out,stopAtContact);
     }
     const steps = Math.ceil(deltaTime / MAX_TIME_STEP);
     if (steps > MAX_TIME_STEPS) throw new RangeError('Collision interval exceeds 64 time steps; subdivide the caller interval');
@@ -710,6 +719,7 @@ export function createCollisionWorld({ world, sector = world && (index => world.
           'Moving collision contact constraints have no feasible velocity', contacts));
         contact = solidHit ?? contactFor({ ...hit.body, position: center, velocity: actualState.velocity }, normal, view.offset);
         corrected = true;
+        if(stopAtContact)return writeMoveResult(out,position,velocity,publicContact(contact),distance,true);
         if (timeLeft > 0) for (let axis = 0; axis < 3; axis++) travelVelocity[axis] = remaining[axis] / timeLeft;
       }
       if (elapsed < duration - EPSILON) return finishMove(out, blockedMotion(safe, timeSeconds, intervalStart + elapsed * timeScale, 'moving-sweep-event-limit',
@@ -728,13 +738,44 @@ export function createCollisionWorld({ world, sector = world && (index => world.
           failedTimeSeconds:valid?queryProgress.timeSeconds:options.timeSeconds??0,safeAtStart:valid,contacts:[]});
     }
   }
-  return { move, moveInto, createMoveResult, ensureSafe, setShipRadius,
+  function disposedQuery(){throw new Error('Collision world disposed');}
+  // A fully covered view handoff ends this query owner's borrowed lifetime.
+  // The next real query acquires a new workspace; physical state is external.
+  function releaseQueryResources(){
+    if(disposed)throw new Error('Collision world disposed');
+    try{if(solidQueryWorkspace!==undefined)world?.releaseSolidQueryWorkspace?.(solidQueryWorkspace);}
+    finally{
+      solidQueryWorkspace=undefined;cache.clear();macroCache.clear();sources.length=0;sampledMargins.length=0;
+      sampledSources=new WeakMap();neighborhoodIndex=null;sampledNeighborhood=null;centeredFrame=undefined;revision=undefined;
+      movingContacts.length=staticNormals.length=staticContactKeys.length=0;
+      solidWork.sweepSolid=solidWork.pointMeshes=solidWork.pointFaces=null;
+      safeMove.contact=recoveredMove.contact=null;delete safeMove.failure;delete recoveredMove.failure;
+    }
+  }
+  function dispose(){
+    if(disposed)return;disposed=true;
+    try{if(solidQueryWorkspace!==undefined)world?.releaseSolidQueryWorkspace?.(solidQueryWorkspace);}
+    finally{
+      solidQueryWorkspace=undefined;solidWork=null;sampledSources=null;
+      cache.clear();macroCache.clear();sources.length=0;sampledMargins.length=0;
+      neighborhoodIndex=null;sampledNeighborhood=null;centeredFrame=undefined;revision=undefined;
+      movingContacts.length=staticNormals.length=staticContactKeys.length=0;
+      safeMove.contact=recoveredMove.contact=null;delete safeMove.failure;delete recoveredMove.failure;
+      // Query providers are the common resource boundary. Replacing them
+      // rejects later queries without adding checks to each sweep iteration.
+      world=undefined;sector=solidProvider=bodyProvider=disposedQuery;
+    }
+  }
+  // Acquire the external query owner last: configuration checks and local
+  // workspace construction cannot strand registry pins if they fail.
+  solidQueryWorkspace=world?.createSolidQueryWorkspace?.();
+  return { move, moveInto, createMoveResult, ensureSafe, setShipRadius,releaseQueryResources,dispose,
     bodies(index, timeSeconds = 0, timeScale = 1) {
       validateTimeScale(timeScale);
       if (!Number.isFinite(timeSeconds)) throw new TypeError('timeSeconds must be finite');
       return sampled(index, timeSeconds, 0, timeScale).map(body => ({ ...body,
         position: [...body.position], velocity: [...body.velocity],
-        ...(body.orbit ? { orbit: { ...body.orbit } } : {}) }));
+        ...(body.orbit ? { orbit: copyOrbit(body.orbit) } : {}) }));
     },
     get cacheSize() { return cache.size; } };
 }

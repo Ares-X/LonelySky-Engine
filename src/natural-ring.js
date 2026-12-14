@@ -44,6 +44,9 @@ for(let k=0;k<4;k++){
 // Expected projected coarse coverage for isotropic orientations before admission.
 // A small mean subtraction, not exact per-pixel optical energy conservation.
 export const NATURAL_RING_COARSE_COLUMN=NATURAL_RING.slots*meanProjectedArea/NATURAL_RING.tile**2;
+// The resolved optical population and residual medium share one LOD policy.
+// These grains are static display microstructure, not collision/orbit bodies.
+export const NATURAL_RING_GRAIN_LOD=Object.freeze({share:.95,fadeStart:450,fadeEnd:700});
 export function naturalRingReferenceAlpha(r){
   if(r<NATURAL_RING.inner||r>NATURAL_RING.outer)return 0;
   const gap=(r-NATURAL_RING.gap)/NATURAL_RING.gapWidth;
@@ -71,37 +74,168 @@ function radialInterval(ox,oz,dx,dz,radius,minimum,maximum,out){
   out[0]=Math.max(minimum,Math.min(first,second));out[1]=Math.min(maximum,Math.max(first,second));
   return out[1]>out[0];
 }
-export function createNaturalRingOpticalWorkspace(){return {outer:new Float64Array(2),inner:new Float64Array(2),intervals:new Float64Array(4),result:{alpha:0,opticalDepth:0,nearest:Infinity,intervalCount:0}};}
+export function createNaturalRingOpticalWorkspace(solar=false){return {outer:new Float64Array(2),inner:new Float64Array(2),intervals:new Float64Array(4),point:new Float64Array(3),direction:new Float64Array(3),material:{response:0,albedo:1,resolvedWeight:0},sun:solar?null:createNaturalRingOpticalWorkspace(true),result:{alpha:0,opticalDepth:0,nearest:Infinity,intervalCount:0,transmission:1,radiance:0}};}
 /** At most two exact finite annular-slab intervals; directions need not be unit. */
 export function naturalRingIntervals(origin,ray,radius,minimum,maximum,w){
-  if(!Array.isArray(origin)||!Array.isArray(ray)||origin.length!==3||ray.length!==3||!origin.every(Number.isFinite)||!ray.every(Number.isFinite)
-    ||Math.hypot(...ray)===0||!Number.isFinite(radius)||radius<=0||!Number.isFinite(minimum)||!Number.isFinite(maximum)||minimum<0||maximum<minimum)throw new RangeError('Invalid natural ring optical ray interval');
-  const out=w.intervals;out.fill(0);let lo=minimum,hi=maximum;
+  if(!(Array.isArray(origin)||ArrayBuffer.isView(origin))||!(Array.isArray(ray)||ArrayBuffer.isView(ray))||origin.length!==3||ray.length!==3||!origin.every(Number.isFinite)||!ray.every(Number.isFinite)
+    ||Math.hypot(ray[0],ray[1],ray[2])===0||!Number.isFinite(radius)||radius<=0||!Number.isFinite(minimum)||!Number.isFinite(maximum)||minimum<0||maximum<minimum)throw new RangeError('Invalid natural ring optical ray interval');
+  const out=w.intervals;out.fill(0);w.result.intervalCount=0;let lo=minimum,hi=maximum;
   if(ray[1]===0){if(Math.abs(origin[1])>=NATURAL_RING.halfHeight)return 0;}
   else {const a=(-NATURAL_RING.halfHeight-origin[1])/ray[1],b=(NATURAL_RING.halfHeight-origin[1])/ray[1];lo=Math.max(lo,Math.min(a,b));hi=Math.min(hi,Math.max(a,b));}
   if(hi<=lo||!radialInterval(origin[0],origin[2],ray[0],ray[2],radius*NATURAL_RING.outer,lo,hi,w.outer))return 0;
   lo=w.outer[0];hi=w.outer[1];
   if(!radialInterval(origin[0],origin[2],ray[0],ray[2],radius*NATURAL_RING.inner,lo,hi,w.inner)){
-    out[0]=lo;out[1]=hi;return 1;
+    out[0]=lo;out[1]=hi;w.result.intervalCount=1;return 1;
   }
   let count=0;
   if(w.inner[0]>lo){out[0]=lo;out[1]=w.inner[0];count++;}
   if(w.inner[1]<hi){out[count*2]=w.inner[1];out[count*2+1]=hi;count++;}
-  return count;
+  w.result.intervalCount=count;return count;
 }
-/** The same fixed eight-cell/interval quadrature as the shader; no light transport claim. */
-export function naturalRingOpticalDepth(origin,ray,radius,minimum,maximum,resolvedNear,w){
-  const count=naturalRingIntervals(origin,ray,radius,minimum,maximum,w),out=w.result;
-  let tau=0;const speed=Math.hypot(...ray);
-  for(let segment=0;segment<count;segment++){
-    const lo=w.intervals[segment*2],hi=w.intervals[segment*2+1],step=(hi-lo)/8;
-    for(let i=0;i<8;i++){
-      const t=lo+(i+.5)*step,x=origin[0]+ray[0]*t,z=origin[2]+ray[2]*t;
-      let f=Math.max(0,Math.min(1,(t*speed-NATURAL_RING.fadeStart)/(NATURAL_RING.fadeEnd-NATURAL_RING.fadeStart)));f=f*f*(3-2*f);
-      tau+=naturalRingMicroTau(Math.hypot(x,z)/radius,resolvedNear?1-f:0)*step*speed/(2*NATURAL_RING.halfHeight);
-    }
+/** Static artistic optical field in L, independent of the unchanged v1 rock
+ * placement. Its vertical integral is the declared local normal optical depth.
+ * No self-gravity, orbital evolution, multiple scattering or grain-resolved
+ * shadowing is modeled. CPU and GLSL share the point field and finite transport;
+ * far complete thin columns additionally use positive subpixel T/C quadrature. */
+export const NATURAL_RING_OPTICS=Object.freeze({viewSteps:32,sunSteps:8,albedo:.84,incidentIrradiance:1.05*Math.PI,ambientRadiance:.035,tailTransmission:1e-4});
+// Shared gain preserves the annular area-weighted normal optical mass while
+// replacing deep diagonal pores with weak static angular clumps.
+// Frozen static optical morphology; 64 unequal radial plateaus, not orbital evolution.
+export const NATURAL_RING_ART_PROFILE=Object.freeze([[0,0.004813426014838339,0.20334330561161043,0.0007701481623741342,0.8493400011979975,0],[0.004813426014838339,0.024575949954227908,0.31167324409782887,0.0012,0.8331885614036583,0.37],[0.024575949954227908,0.05234778896699518,0.13521751318573955,0.0012,0.8471825631638058,0.74],[0.05234778896699518,0.05857608399236566,0,0.0009965272040592776,0.834652710154187,1.1099999999999999],[0.05857608399236566,0.06913515777639229,0.22279366825819016,0.0012,0.9440021447674372,1.48],[0.06913515777639229,0.0771888498089287,0.31804433361589907,0.0012,0.878202812706586,1.85],[0.0771888498089287,0.10570243980818785,0.2713007213294506,0.0012,0.8480599855375476,2.2199999999999998],[0.10570243980818785,0.1307564575251849,0.2862346119850874,0.0012,0.8599517283099704,2.59],[0.1307564575251849,0.13480690499200929,0.22025329184532166,0.0006480715946919035,0.8837403337308206,2.96],[0.13480690499200929,0.13959613696224749,0.2602941939622164,0.000766277115238112,0.9299023537500761,3.33],[0.13959613696224749,0.1620859797746248,0.9838902006093412,0.0012,0.7110323744895869,1.91],[0.1620859797746248,0.19118688195655292,1.09213994397223,0.0012,0.747142891662661,2.28],[0.19118688195655292,0.21876275126193234,0.6363462003674358,0.0012,0.7196548361866736,2.65],[0.21876275126193234,0.22302613498990087,1.107380908858031,0.0006821413964749646,0.7068507535685785,3.0199999999999996],[0.22302613498990087,0.22928525982675907,0.5308230845797807,0.0010014599738973119,0.618523864268791,3.3899999999999997],[0.22928525982675907,0.24848185972897613,0.7033032630160452,0.0012,0.6604379597888329,3.76],[0.24848185972897613,0.26513491058303523,0.5030661449562759,0.0012,0.6875224977335893,4.13],[0.26513491058303523,0.2849331745083536,0,0.0012,0.6947225735825487,4.5],[0.2849331745083536,0.30257438147440413,0.985650736073032,0.0012,0.6691793062794023,4.87],[0.30257438147440413,0.32797190517998254,0.7013719906806946,0.0012,0.7111564091243782,5.24],[0.32797190517998254,0.33525132567628707,1.1881461787559093,0.0011647072794087254,0.269703257586807,3.82],[0.33525132567628707,0.34207199286145673,1.402011247139424,0.0010913067496271455,0.24741645605769008,4.1899999999999995],[0.34207199286145673,0.35055406995458543,1.4979819662459193,0.0012,0.3503248252812773,4.56],[0.35055406995458543,0.3600117736729571,1.5249372351728379,0.0012,0.29078877564985306,4.93],[0.3600117736729571,0.37292361720807743,1.9929925443567336,0.0012,0.29900947254151106,5.3],[0.37292361720807743,0.3971503616797374,0,0.0012,0.5855255783046596,5.7299999999999995],[0.3971503616797374,0.4036549543061769,0,0.0010407348202303268,0.4918856671289541,6.1],[0.4036549543061769,0.4226869548225179,0.12,0.0012,0.5689398752502166,6.47],[0.4226869548225179,0.43609846876820246,0,0.0012,0.5457487079990097,6.84],[0.43609846876820246,0.44245829675153625,0,0.001017572477333406,0.5610903616505676,7.209999999999999],[0.44245829675153625,0.48657982389421967,0.7779816357791426,0.0012,0.1737410756223835,7.64],[0.48657982389421967,0.5047896155178007,1.0955507095195354,0.0012,0.1883796697645448,8.01],[0.5047896155178007,0.5232409096567443,1.1337188272550704,0.0012,0.18995617925422265,8.379999999999999],[0.5232409096567443,0.5315614622796088,1.3883564287535848,0.0012,0.07677967843366787,8.75],[0.5315614622796088,0.5371107727638348,0,0.0008878896774761636,0.18918388983467593,9.12],[0.5371107727638348,0.5822506219109586,1.420325783837587,0.0012,0.0654322401783429,9.49],[0.5822506219109586,0.5905118042143733,1.0031551632508637,0.0012,0.06555123058380559,9.86],[0.5905118042143733,0.6078496225549612,1.4065185224674643,0.0012,0.17270515809534118,10.23],[0.6078496225549612,0.6169951400828477,0.7043386713266373,0.0012,0.05296546001220122,10.6],[0.6169951400828477,0.6459210502344271,1.2144628066457808,0.0012,0.093927561880555,10.969999999999999],[0.6459210502344271,0.6741708346688972,0.844121633924544,0.0012,0.18496209438191724,11.34],[0.6741708346688972,0.6842201438461956,0.8777553103379907,0.0012,0.15633070372743532,11.71],[0.6842201438461956,0.7041493208865995,1.1002071855813267,0.0012,0.04532441454241053,12.079999999999998],[0.7041493208865995,0.7201965410569712,0,0.0012,0.11436961360042915,12.45],[0.7201965410569712,0.7269363635746524,0.883738798968494,0.0010783716028289982,0.1430682071414776,12.82],[0.7269363635746524,0.7324319578577699,1.376863255377859,0.0008792950852988035,0.0627693638834171,13.19],[0.7324319578577699,0.7556437711450386,0.16123474126160142,0.0012,0.4296409731288441,9.549999999999999],[0.7556437711450386,0.7671807790841985,0.13845006949156521,0.0012,0.5095017408276908,9.919999999999998],[0.7671807790841985,0.7889913830907362,0.09927523121237754,0.0012,0.4730150009528734,10.29],[0.7889913830907362,0.8003863037752413,0.0706293793514371,0.0012,0.5335706374398432,10.659999999999998],[0.8003863037752413,0.8264177333096369,0.6580025650370868,0.0012,0.18457446574931965,11.459999999999999],[0.8264177333096369,0.8580946460707249,0.66218419245407,0.0012,0.23428009347291665,11.829999999999998],[0.8580946460707249,0.8838414002518573,0.7014382679011674,0.0012,0.213401594448369,12.2],[0.8838414002518573,0.8879201131797629,0.5694117531865835,0.0006525940684649001,0.25756578393513335,12.569999999999999],[0.8879201131797629,0.8932638645264687,0.9526732007328421,0.0008550002154729164,0.22748868150403723,12.94],[0.8932638645264687,0.9255984620854166,0.6031421252198518,0.0012,0.20615177675383164,13.309999999999999],[0.9255984620854166,0.9329570553980785,0.5584137487631292,0.0011773749300258984,0.2670010916586034,13.68],[0.9329570553980785,0.9369674661113105,0.3850393735334278,0.0006416657141171278,0.17390512353042142,14.049999999999999],[0.9369674661113105,0.9633607939486746,0.7138452919740231,0.0012,0.18351986195659264,14.419999999999998],[0.9633607939486746,0.9682653327067938,0,0.0007847262012990796,0.1458555574459024,14.79],[0.9682653327067938,0.978713593579182,0.5016410429891199,0.0012,0.19859577889321373,15.16],[0.978713593579182,0.9915433737893978,0.7654068020105363,0.0012,0.25945953134680166,15.53],[0.9915433737893978,0.9959911509790065,0.7164810412142426,0.0007116443503373838,0.19799681493779644,15.899999999999999],[0.9959911509790065,1,0.40976837202087046,0.0006414158433589634,0.24804199020611123,16.27]].map(Object.freeze));
+const RING_ART_AREA=2.8475000000000001,RING_ART_MASS=.675,RING_ART_A=0.62566479482165216,RING_ART_B=-0.0092195573698334293,RING_ART_C=-0.0058282297546845925;
+function ringArtIndex(u){let low=0,high=63;for(let i=0;i<6;i++){const middle=(low+high)>>1;if(u<NATURAL_RING_ART_PROFILE[middle][1])high=middle;else low=middle+1;}return low;}
+function ringArtGain(phase){const p=phase*6.283185307179586;return RING_ART_MASS/(RING_ART_A+RING_ART_B*Math.sin(p)+RING_ART_C*Math.cos(p));}
+// Each adaptive cell has an odd compact quintic lobe: integral zero,
+// endpoint value/derivative zero, absolute value <=1. Unequal splits are
+// body-fixed and need no lookup texture or growing cache.
+function ringArtLobe(s,seed,levels,footprint=0){
+  if(s<=0||s>=1)return 0;let q=s,key=seed,width=1;
+  for(let level=0;level<levels;level++){
+    const h=key*.7548776662466927+.569840290998;const cut=.28+.44*(h-Math.floor(h));
+    if(q<cut){q/=cut;width*=cut;key=key*1.324717957244746+1.1;}
+    else{q=(q-cut)/(1-cut);width*=1-cut;key=key*1.324717957244746+2.7;}
   }
-  out.alpha=-Math.expm1(-tau);out.opticalDepth=tau;out.nearest=count?w.intervals[0]:Infinity;out.intervalCount=count;return out;
+  const h=key*.569840290998+.438578026081;const weight=.65+.35*(h-Math.floor(h));
+  const keep=1-opticalSmooth(.5,1.5,footprint/width);
+  return 55.90169943749474*q*q*(1-q)*(1-q)*(2*q-1)*weight*keep;
+}
+export function naturalRingArtTint(r,phase,out,footprintR=0){
+  const u=clamp01((r*r-1.5625)/RING_ART_AREA),row=NATURAL_RING_ART_PROFILE[ringArtIndex(u)];
+  const core=row[1]-row[0]-2*row[3],s=(u-row[0]-row[3])/core,seed=row[5]+phase*.137;
+  const footprint=footprintR*2*r/RING_ART_AREA/core;
+  const coarse=ringArtLobe(s,seed,1,footprint),fine=ringArtLobe(s,seed+17.319,2,footprint);
+  const dust=clamp01(row[4]+.05*Math.sin(phase*6.283185307179586+row[5])+.06*coarse+.03*fine);
+  const reflectance=1+.06*coarse+.04*fine;
+  out[0]=(.76+.31*dust)*reflectance;out[1]=(.92-.14*dust)*reflectance;out[2]=(1.12-.56*dust)*reflectance;return out;
+}
+
+const clamp01=x=>Math.max(0,Math.min(1,x));
+function opticalSmooth(a,b,x){const t=clamp01((x-a)/(b-a));return t*t*(3-2*t);}
+export function naturalRingVisualSigma(x,y,z,radius,phase=0){
+  const r=Math.hypot(x,z)/radius,h=NATURAL_RING.halfHeight;
+  if(r<=NATURAL_RING.inner||r>=NATURAL_RING.outer||Math.abs(y)>=h)return 0;
+  const u=(r*r-1.5625)/RING_ART_AREA,row=NATURAL_RING_ART_PROFILE[ringArtIndex(u)];
+  const feather=opticalSmooth(0,row[3],u-row[0])*opticalSmooth(0,row[3],row[1]-u);
+  const s=(u-row[0]-row[3])/(row[1]-row[0]-2*row[3]),seed=row[5]+phase*.137;
+  const detail=.23*ringArtLobe(s,seed,1)+.14*ringArtLobe(s,seed+17.319,2);
+  const tau=ringArtGain(phase)*row[2]*(1+.12*Math.sin(phase*6.283185307179586+row[5]))*feather*(1+detail);
+  const vertical=1-y*y/(h*h);
+  return tau*15/(16*h)*vertical*vertical;
+}
+function opticalTau(origin,ray,radius,minimum,maximum,phase,steps,w,resolvedNear=false,grainsResolved=false){
+  const count=naturalRingIntervals(origin,ray,radius,minimum,maximum,w);let tau=0;
+  const speed=Math.hypot(ray[0],ray[1],ray[2]);
+  for(let segment=0;segment<count;segment++){
+    const lo=w.intervals[segment*2],span=w.intervals[segment*2+1]-lo;
+    for(let i=0;i<steps;i++){const t=lo+(i+.5)*span/steps;
+      const allocation=1-(resolvedNear?NATURAL_RING_COARSE_COLUMN*(1-opticalSmooth(NATURAL_RING.fadeStart,NATURAL_RING.fadeEnd,t*speed)):0)
+        -(grainsResolved?NATURAL_RING_GRAIN_LOD.share*(1-opticalSmooth(NATURAL_RING_GRAIN_LOD.fadeStart,NATURAL_RING_GRAIN_LOD.fadeEnd,t*speed)):0);
+      tau+=naturalRingVisualSigma(origin[0]+ray[0]*t,origin[1]+ray[1]*t,origin[2]+ray[2]*t,radius,phase)*allocation*span*speed/steps;}
+  }return tau;
+}
+export function naturalRingOpticalDepth(origin,ray,radius,minimum,maximum,resolvedNear,w,grainsResolved=false){
+  const tau=opticalTau(origin,ray,radius,minimum,maximum,0,NATURAL_RING_OPTICS.viewSteps,w,resolvedNear,grainsResolved),out=w.result;
+  out.alpha=-Math.expm1(-tau);out.opticalDepth=tau;out.nearest=w.result.intervalCount?w.intervals[0]:Infinity;
+  out.transmission=Math.exp(-tau);out.radiance=0;return out;
+}
+export function naturalRingSunTransmission(point,light,radius,phase,w,steps=NATURAL_RING_OPTICS.sunSteps){
+  const along=point[0]*light[0]+point[1]*light[1]+point[2]*light[2];
+  if(along<0&&point[0]*point[0]+point[1]*point[1]+point[2]*point[2]-along*along<radius*radius)return 0;
+  return Math.exp(-opticalTau(point,light,radius,0,1e15,phase,steps,w));
+}
+/** HG probability per steradian. Near Lambert uses E=1.05PI, hence its
+ * unit-albedo normal radiance is E/PI=1.05. Both consumers share that E. */
+export function naturalRingPhase(cosine){
+  const g=-.28;return (1-g*g)/(4*Math.PI*Math.pow(1+g*g-2*g*cosine,1.5));
+}
+// Smooth, body-fixed optical flake material. These lobes describe unresolved
+// ice reflection; they create no particles, density, collision or shadow solids.
+function materialHash(x,z,phase){
+  let a=x*.1031-Math.floor(x*.1031),b=z*.1031-Math.floor(z*.1031),c=phase*.1031-Math.floor(phase*.1031);
+  const d=a*(b+33.33)+b*(c+33.33)+c*(a+33.33);a+=d;b+=d;c+=d;
+  const value=(a+b)*c;return value-Math.floor(value);
+}
+function materialNoise(x,z,phase){
+  const ix=Math.floor(x),iz=Math.floor(z);let fx=x-ix,fz=z-iz;
+  fx=fx*fx*(3-2*fx);fz=fz*fz*(3-2*fz);
+  const a=materialHash(ix,iz,phase),b=materialHash(ix+1,iz,phase),c=materialHash(ix,iz+1,phase),d=materialHash(ix+1,iz+1,phase);
+  return (a+(b-a)*fx)*(1-fz)+(c+(d-c)*fx)*fz;
+}
+function flakeResponse(point,ray,light,phase,scale,power){
+  const r=Math.hypot(point[0],point[2]),rx=point[0]/r,rz=point[2]/r;
+  const sr=(materialNoise(point[0]/scale,point[2]/scale,phase+17)*2-1)*.7;
+  const st=(materialNoise(point[0]/scale,point[2]/scale,phase+47)*2-1)*.24;
+  let nx=rx*sr-rz*st,ny=.8,nz=rz*sr+rx*st;
+  const inverse=1/Math.hypot(nx,ny,nz);nx*=inverse;ny*=inverse;nz*=inverse;
+  let nL=nx*light[0]+ny*light[1]+nz*light[2];
+  if(nL<0){nx=-nx;ny=-ny;nz=-nz;nL=-nL;}
+  const cosine=Math.max(0,-((2*nL*nx-light[0])*ray[0]+(2*nL*ny-light[1])*ray[1]+(2*nL*nz-light[2])*ray[2]));
+  return nL*(power+1)/(2*Math.PI)*cosine**power;
+}
+/** A two-scale material evaluated at the absorption-weighted column centroid.
+ * This is a reconstruction of unresolved reflection, not resolved volume grains.
+ * footprint is the largest physical pixel derivative there. Unresolved lobes
+ * become the normalized HG mean, so hidden detail cannot retain fake directions. */
+export function naturalRingMaterial(point,ray,light,phase,footprint,out){
+  const coarse=1-opticalSmooth(.5,1.5,footprint/384),fine=1-opticalSmooth(.5,1.5,footprint/96);
+  const w0=.12*coarse,w1=.08*fine,base=naturalRingPhase(ray[0]*light[0]+ray[1]*light[1]+ray[2]*light[2]);
+  if(coarse===0){out.response=base;out.albedo=.85;out.resolvedWeight=0;return out;}
+  out.response=base*(1-w0-w1)+w0*flakeResponse(point,ray,light,phase,384,16);
+  if(fine>0)out.response+=w1*flakeResponse(point,ray,light,phase,96,28);
+  out.albedo=.70+.30*(.5+(materialNoise(point[0]/384,point[2]/384,phase+83)-.5)*coarse);
+  out.resolvedWeight=w0+w1;return out;
+}
+export function naturalRingTransfer(origin,ray,radius,minimum,maximum,phase,light,resolvedNear,w,viewSteps=NATURAL_RING_OPTICS.viewSteps,sunSteps=NATURAL_RING_OPTICS.sunSteps,footprint=Infinity,grainsResolved=false){
+  const count=naturalRingIntervals(origin,ray,radius,minimum,maximum,w),out=w.result;
+  out.intervalCount=count;out.nearest=count?w.intervals[0]:Infinity;
+  let T=1,solarPower=0,cx=0,cy=0,cz=0;const speed=Math.hypot(ray[0],ray[1],ray[2]);
+  const point=w.point,sun=w.sun,unitRay=w.direction;
+  for(let axis=0;axis<3;axis++)unitRay[axis]=ray[axis]/speed;
+  for(let segment=0;segment<count;segment++){
+    const lo=w.intervals[segment*2],span=w.intervals[segment*2+1]-lo;
+    for(let i=0;i<viewSteps;i++){
+      // Cubic spacing resolves the first illuminated mean-free-path on long
+      // grazing chords instead of sampling its distant midpoint first.
+      const a=i/viewSteps,b=(i+1)/viewSteps,start=lo+span*a*a*a,end=lo+span*b*b*b,t=(start+end)*.5;
+      for(let k=0;k<3;k++)point[k]=origin[k]+ray[k]*t;
+      let sigma=naturalRingVisualSigma(point[0],point[1],point[2],radius,phase);
+      const coarseShare=resolvedNear?NATURAL_RING_COARSE_COLUMN*(1-opticalSmooth(NATURAL_RING.fadeStart,NATURAL_RING.fadeEnd,t*speed)):0;
+      const grainShare=grainsResolved?NATURAL_RING_GRAIN_LOD.share*(1-opticalSmooth(NATURAL_RING_GRAIN_LOD.fadeStart,NATURAL_RING_GRAIN_LOD.fadeEnd,t*speed)):0;
+      sigma*=1-coarseShare-grainShare;
+      const absorbed=-Math.expm1(-sigma*(end-start)*speed);
+      const weight=T*absorbed;
+      solarPower+=weight*naturalRingSunTransmission(point,light,radius,phase,sun,sunSteps);
+      cx+=weight*point[0];cy+=weight*point[1];cz+=weight*point[2];T*=1-absorbed;
+      if(T<NATURAL_RING_OPTICS.tailTransmission)break;
+    }
+    if(T<NATURAL_RING_OPTICS.tailTransmission)break;
+  }
+  const alpha=1-T;let C=0;
+  if(alpha>0){point[0]=cx/alpha;point[1]=cy/alpha;point[2]=cz/alpha;
+    const material=naturalRingMaterial(point,unitRay,light,phase,footprint,w.material);
+    C=NATURAL_RING_OPTICS.albedo*material.albedo*(NATURAL_RING_OPTICS.ambientRadiance*alpha+NATURAL_RING_OPTICS.incidentIrradiance*material.response*solarPower);
+  }
+  out.transmission=T;out.radiance=C;out.alpha=alpha;out.opticalDepth=-Math.log(T);return out;
 }
 function makeRecord(){return {id:'',parentId:'',role:'natural-ring-debris',mode:NATURAL_RING.mode,
   position:[0,0,0],frame:new Array(9).fill(0),localPosition:[0,0,0],localFrame:new Array(9).fill(0),
@@ -247,6 +381,7 @@ export function createNaturalRingField({seed='lonelysky',parentsInBounds=cosmicS
 
 // Radius-normalized GLSL counterpart. Constants come from this same owner.
 export const NATURAL_RING_GLSL=/* glsl */`
+uniform bool uNaturalRingGrainResolved;
 bool naturalRingRadial(vec2 origin,vec2 ray,float radius,float minimum,float maximum,out vec2 interval){
   interval=vec2(0.);float a=dot(ray,ray),b=dot(origin,ray),c=dot(origin,origin)-radius*radius;
   if(a==0.){if(c>=0.)return false;interval=vec2(minimum,maximum);return true;}
@@ -270,33 +405,262 @@ int naturalRingIntervals(vec3 origin,vec3 ray,float minimum,float maximum,out ve
   if(inner.y<hi){if(count==0)intervals.xy=vec2(inner.y,hi);else intervals.zw=vec2(inner.y,hi);count++;}
   return count;
 }
-float naturalRingAlpha(float r){
-  if(r<${NATURAL_RING.inner}||r>${NATURAL_RING.outer})return 0.;
-  float gap=(r-${NATURAL_RING.gap})/${NATURAL_RING.gapWidth};
-  return (.62+.15*sin(r*330.))*(1.-.8*exp(-gap*gap))*.72;
+// Static, area-normalized non-equidistant optical families.
+const vec4 ringArtBands[64]=vec4[](vec4(0.0000000000000000,0.0048134260148383389,0.20334330561161043,0.00077014816237413423),vec4(0.0048134260148383389,0.024575949954227908,0.31167324409782887,0.0011999999999999999),vec4(0.024575949954227908,0.052347788966995178,0.13521751318573955,0.0011999999999999999),vec4(0.052347788966995178,0.058576083992365663,0.0000000000000000,0.00099652720405927759),vec4(0.058576083992365663,0.069135157776392286,0.22279366825819016,0.0011999999999999999),vec4(0.069135157776392286,0.077188849808928706,0.31804433361589907,0.0011999999999999999),vec4(0.077188849808928706,0.10570243980818785,0.27130072132945060,0.0011999999999999999),vec4(0.10570243980818785,0.13075645752518489,0.28623461198508737,0.0011999999999999999),vec4(0.13075645752518489,0.13480690499200929,0.22025329184532166,0.00064807159469190353),vec4(0.13480690499200929,0.13959613696224749,0.26029419396221642,0.00076627711523811202),vec4(0.13959613696224749,0.16208597977462480,0.98389020060934118,0.0011999999999999999),vec4(0.16208597977462480,0.19118688195655292,1.0921399439722299,0.0011999999999999999),vec4(0.19118688195655292,0.21876275126193234,0.63634620036743583,0.0011999999999999999),vec4(0.21876275126193234,0.22302613498990087,1.1073809088580311,0.00068214139647496455),vec4(0.22302613498990087,0.22928525982675907,0.53082308457978067,0.0010014599738973119),vec4(0.22928525982675907,0.24848185972897613,0.70330326301604518,0.0011999999999999999),vec4(0.24848185972897613,0.26513491058303523,0.50306614495627588,0.0011999999999999999),vec4(0.26513491058303523,0.28493317450835359,0.0000000000000000,0.0011999999999999999),vec4(0.28493317450835359,0.30257438147440413,0.98565073607303200,0.0011999999999999999),vec4(0.30257438147440413,0.32797190517998254,0.70137199068069456,0.0011999999999999999),vec4(0.32797190517998254,0.33525132567628707,1.1881461787559093,0.0011647072794087254),vec4(0.33525132567628707,0.34207199286145673,1.4020112471394239,0.0010913067496271455),vec4(0.34207199286145673,0.35055406995458543,1.4979819662459193,0.0011999999999999999),vec4(0.35055406995458543,0.36001177367295711,1.5249372351728379,0.0011999999999999999),vec4(0.36001177367295711,0.37292361720807743,1.9929925443567336,0.0011999999999999999),vec4(0.37292361720807743,0.39715036167973738,0.0000000000000000,0.0011999999999999999),vec4(0.39715036167973738,0.40365495430617693,0.0000000000000000,0.0010407348202303268),vec4(0.40365495430617693,0.42268695482251789,0.12000000000000000,0.0011999999999999999),vec4(0.42268695482251789,0.43609846876820246,0.0000000000000000,0.0011999999999999999),vec4(0.43609846876820246,0.44245829675153625,0.0000000000000000,0.0010175724773334061),vec4(0.44245829675153625,0.48657982389421967,0.77798163577914259,0.0011999999999999999),vec4(0.48657982389421967,0.50478961551780066,1.0955507095195354,0.0011999999999999999),vec4(0.50478961551780066,0.52324090965674430,1.1337188272550704,0.0011999999999999999),vec4(0.52324090965674430,0.53156146227960877,1.3883564287535848,0.0011999999999999999),vec4(0.53156146227960877,0.53711077276383479,0.0000000000000000,0.00088788967747616360),vec4(0.53711077276383479,0.58225062191095855,1.4203257838375869,0.0011999999999999999),vec4(0.58225062191095855,0.59051180421437333,1.0031551632508637,0.0011999999999999999),vec4(0.59051180421437333,0.60784962255496122,1.4065185224674643,0.0011999999999999999),vec4(0.60784962255496122,0.61699514008284773,0.70433867132663730,0.0011999999999999999),vec4(0.61699514008284773,0.64592105023442714,1.2144628066457808,0.0011999999999999999),vec4(0.64592105023442714,0.67417083466889716,0.84412163392454398,0.0011999999999999999),vec4(0.67417083466889716,0.68422014384619556,0.87775531033799070,0.0011999999999999999),vec4(0.68422014384619556,0.70414932088659954,1.1002071855813267,0.0011999999999999999),vec4(0.70414932088659954,0.72019654105697117,0.0000000000000000,0.0011999999999999999),vec4(0.72019654105697117,0.72693636357465241,0.88373879896849405,0.0010783716028289982),vec4(0.72693636357465241,0.73243195785776993,1.3768632553778590,0.00087929508529880349),vec4(0.73243195785776993,0.75564377114503856,0.16123474126160142,0.0011999999999999999),vec4(0.75564377114503856,0.76718077908419846,0.13845006949156521,0.0011999999999999999),vec4(0.76718077908419846,0.78899138309073624,0.099275231212377538,0.0011999999999999999),vec4(0.78899138309073624,0.80038630377524134,0.070629379351437094,0.0011999999999999999),vec4(0.80038630377524134,0.82641773330963686,0.65800256503708676,0.0011999999999999999),vec4(0.82641773330963686,0.85809464607072494,0.66218419245407001,0.0011999999999999999),vec4(0.85809464607072494,0.88384140025185731,0.70143826790116737,0.0011999999999999999),vec4(0.88384140025185731,0.88792011317976294,0.56941175318658355,0.00065259406846490014),vec4(0.88792011317976294,0.89326386452646866,0.95267320073284212,0.00085500021547291638),vec4(0.89326386452646866,0.92559846208541663,0.60314212521985178,0.0011999999999999999),vec4(0.92559846208541663,0.93295705539807849,0.55841374876312921,0.0011773749300258984),vec4(0.93295705539807849,0.93696746611131054,0.38503937353342782,0.00064166571411712777),vec4(0.93696746611131054,0.96336079394867458,0.71384529197402313,0.0011999999999999999),vec4(0.96336079394867458,0.96826533270679382,0.0000000000000000,0.00078472620129907964),vec4(0.96826533270679382,0.97871359357918197,0.50164104298911993,0.0011999999999999999),vec4(0.97871359357918197,0.99154337378939783,0.76540680201053635,0.0011999999999999999),vec4(0.99154337378939783,0.99599115097900648,0.71648104121424261,0.00071164435033738377),vec4(0.99599115097900648,1.0000000000000000,0.40976837202087046,0.00064141584335896339));
+const vec2 ringArtMaterials[64]=vec2[](vec2(0.84934000119799746,0.0000000000000000),vec2(0.83318856140365827,0.37000000000000000),vec2(0.84718256316380580,0.73999999999999999),vec2(0.83465271015418696,1.1099999999999999),vec2(0.94400214476743716,1.4800000000000000),vec2(0.87820281270658596,1.8500000000000001),vec2(0.84805998553754758,2.2199999999999998),vec2(0.85995172830997035,2.5899999999999999),vec2(0.88374033373082062,2.9600000000000000),vec2(0.92990235375007613,3.3300000000000001),vec2(0.71103237448958689,1.9099999999999999),vec2(0.74714289166266101,2.2799999999999998),vec2(0.71965483618667359,2.6499999999999999),vec2(0.70685075356857852,3.0199999999999996),vec2(0.61852386426879102,3.3899999999999997),vec2(0.66043795978883291,3.7599999999999998),vec2(0.68752249773358931,4.1299999999999999),vec2(0.69472257358254874,4.5000000000000000),vec2(0.66917930627940225,4.8700000000000001),vec2(0.71115640912437816,5.2400000000000002),vec2(0.26970325758680702,3.8199999999999998),vec2(0.24741645605769008,4.1899999999999995),vec2(0.35032482528127729,4.5599999999999996),vec2(0.29078877564985306,4.9299999999999997),vec2(0.29900947254151106,5.2999999999999998),vec2(0.58552557830465957,5.7299999999999995),vec2(0.49188566712895410,6.0999999999999996),vec2(0.56893987525021661,6.4699999999999998),vec2(0.54574870799900965,6.8399999999999999),vec2(0.56109036165056758,7.2099999999999991),vec2(0.17374107562238350,7.6399999999999997),vec2(0.18837966976454479,8.0099999999999998),vec2(0.18995617925422265,8.3799999999999990),vec2(0.076779678433667869,8.7500000000000000),vec2(0.18918388983467593,9.1199999999999992),vec2(0.065432240178342899,9.4900000000000002),vec2(0.065551230583805589,9.8599999999999994),vec2(0.17270515809534118,10.230000000000000),vec2(0.052965460012201218,10.600000000000000),vec2(0.093927561880554997,10.969999999999999),vec2(0.18496209438191724,11.340000000000000),vec2(0.15633070372743532,11.710000000000001),vec2(0.045324414542410527,12.079999999999998),vec2(0.11436961360042915,12.449999999999999),vec2(0.14306820714147761,12.820000000000000),vec2(0.062769363883417098,13.190000000000000),vec2(0.42964097312884408,9.5499999999999989),vec2(0.50950174082769084,9.9199999999999982),vec2(0.47301500095287341,10.289999999999999),vec2(0.53357063743984323,10.659999999999998),vec2(0.18457446574931965,11.459999999999999),vec2(0.23428009347291665,11.829999999999998),vec2(0.21340159444836901,12.199999999999999),vec2(0.25756578393513335,12.569999999999999),vec2(0.22748868150403723,12.940000000000000),vec2(0.20615177675383164,13.309999999999999),vec2(0.26700109165860342,13.680000000000000),vec2(0.17390512353042142,14.049999999999999),vec2(0.18351986195659264,14.419999999999998),vec2(0.14585555744590240,14.789999999999999),vec2(0.19859577889321373,15.160000000000000),vec2(0.25945953134680166,15.529999999999999),vec2(0.19799681493779644,15.899999999999999),vec2(0.24804199020611123,16.270000000000000));
+int naturalRingArtIndex(float u){int low=0,high=63;for(int i=0;i<6;i++){int middle=(low+high)/2;if(u<ringArtBands[middle].y)high=middle;else low=middle+1;}return low;}
+float naturalRingArtLobe(float s,float seed,int levels,float footprint){
+  if(s<=0.||s>=1.)return 0.;float q=s,key=seed,width=1.;
+  for(int level=0;level<2;level++){
+    if(level>=levels)break;
+    float cut=.28+.44*fract(key*.7548776662466927+.569840290998);
+    if(q<cut){q/=cut;width*=cut;key=key*1.324717957244746+1.1;}
+    else{q=(q-cut)/(1.-cut);width*=1.-cut;key=key*1.324717957244746+2.7;}
+  }
+  float weight=.65+.35*fract(key*.569840290998+.438578026081);
+  float keep=1.-smoothstep(.5,1.5,footprint/width);
+  return 55.90169943749474*q*q*(1.-q)*(1.-q)*(2.*q-1.)*weight*keep;
 }
-float naturalRingColumn(vec3 origin,vec3 ray,float minimum,float maximum,bool resolvedNear,
-  out float nearest,out float litShare){
-  nearest=1.e25;litShare=0.;vec4 intervals;
-  int count=naturalRingIntervals(origin,ray,minimum,maximum,intervals);
-  if(count==0)return 0.;nearest=intervals.x;
-  float transmission=1.,lit=0.;
+vec3 naturalRingArtTint(float r,float phase,float footprintR){
+  int index=naturalRingArtIndex(clamp((r*r-1.5625)/2.8475000000000001,0.,1.));
+  vec4 row=ringArtBands[index];vec2 material=ringArtMaterials[index];
+  float core=row.y-row.x-2.*row.w,s=((r*r-1.5625)/2.8475-row.x-row.w)/core,seed=material.y+phase*.137;
+  float footprint=footprintR*2.*r/2.8475/core;
+  float coarse=naturalRingArtLobe(s,seed,1,footprint),fine=naturalRingArtLobe(s,seed+17.319,2,footprint);
+  float dust=clamp(material.x+.05*sin(phase*6.283185307179586+material.y)+.06*coarse+.03*fine,0.,1.);
+  return mix(vec3(.76,.92,1.12),vec3(1.07,.78,.56),dust)*(1.+.06*coarse+.04*fine);
+}
+float naturalRingSigma(vec3 point){
+  float r=length(point.xz),h=64.,y=point.y*uBodyRadius;
+  if(r<=1.25||r>=2.1||abs(y)>=h)return 0.;
+  float u=(r*r-1.5625)/2.8475000000000001;int index=naturalRingArtIndex(u);vec4 row=ringArtBands[index];
+  float p=uPhase*6.283185307179586;
+  float gain=.675/(0.62566479482165216+-0.0092195573698334293*sin(p)+-0.0058282297546845925*cos(p));
+  float feather=smoothstep(0.,row.w,u-row.x)*smoothstep(0.,row.w,row.y-u);
+  float s=(u-row.x-row.w)/(row.y-row.x-2.*row.w),seed=ringArtMaterials[index].y+uPhase*.137;
+  float detail=.23*naturalRingArtLobe(s,seed,1,0.)+.14*naturalRingArtLobe(s,seed+17.319,2,0.);
+  float tau=gain*row.z*(1.+.12*sin(p+ringArtMaterials[index].y))*feather*(1.+detail);
+  float vertical=1.-y*y/(h*h);return tau*15./(16.*h)*vertical*vertical;
+}
+// Finite annular solar column, eight fixed cells per connected interval.
+// This is single scattering in a static artistic medium, not a grain ray trace.
+float naturalRingSunTransmission(vec3 point){
+  float along=dot(point,uLight);
+  if(along<0.&&dot(point,point)-along*along<1.)return 0.;
+  vec4 intervals;int count=naturalRingIntervals(point,uLight,0.,1.e15,intervals);float tau=0.;
   for(int segment=0;segment<2;segment++){
     if(segment>=count)break;
     vec2 span=segment==0?intervals.xy:intervals.zw;
-    float stepSize=(span.y-span.x)/8.;
-    for(int stepIndex=0;stepIndex<8;stepIndex++){
-      float t=span.x+(float(stepIndex)+.5)*stepSize;
-      vec3 point=origin+ray*t;
-      float alpha=naturalRingAlpha(length(point.xz));
-      float nearWeight=resolvedNear?1.-smoothstep(${NATURAL_RING.fadeStart.toFixed(1)},${NATURAL_RING.fadeEnd.toFixed(1)},t*uBodyRadius):0.;
-      float tau=-log(1.-alpha)-${NATURAL_RING_COARSE_COLUMN.toPrecision(17)}*alpha*nearWeight;
-      float absorbed=1.-exp(-tau*stepSize*uBodyRadius/${(NATURAL_RING.halfHeight*2).toFixed(1)});
-      float along=dot(-point,uLight);
-      float shadow=along>0.?1.-smoothstep(.97,1.02,length(cross(point,uLight))):0.;
-      lit+=transmission*absorbed*(1.-shadow*.95);transmission*=1.-absorbed;
+    float stepSize=(span.y-span.x)/${NATURAL_RING_OPTICS.sunSteps.toFixed(1)};
+    for(int i=0;i<${NATURAL_RING_OPTICS.sunSteps};i++){
+      vec3 samplePoint=point+uLight*(span.x+(float(i)+.5)*stepSize);
+      tau+=naturalRingSigma(samplePoint)*stepSize*uBodyRadius;
     }
   }
-  float alpha=1.-transmission;litShare=alpha>0.?lit/alpha:0.;return alpha;
+  return exp(-tau);
 }
+float naturalRingPhase(float cosine){
+  const float g=-.28;return (1.-g*g)/(12.566370614359172*pow(1.+g*g-2.*g*cosine,1.5));
+}
+float naturalRingMaterialHash(vec2 cell,float phase){
+  vec3 p=fract(vec3(cell,phase)*.1031);p+=dot(p,p.yzx+33.33);return fract((p.x+p.y)*p.z);
+}
+float naturalRingMaterialNoise(vec2 point,float phase){
+  vec2 cell=floor(point),f=fract(point);f=f*f*(3.-2.*f);
+  return mix(mix(naturalRingMaterialHash(cell,phase),naturalRingMaterialHash(cell+vec2(1,0),phase),f.x),
+    mix(naturalRingMaterialHash(cell+vec2(0,1),phase),naturalRingMaterialHash(cell+vec2(1,1),phase),f.x),f.y);
+}
+float naturalRingFlake(vec3 point,vec3 ray,float scale,float power){
+  vec2 radial=normalize(point.xz),tangent=vec2(-radial.y,radial.x);
+  float sr=(naturalRingMaterialNoise(point.xz/scale,uPhase+17.)*2.-1.)*.7;
+  float st=(naturalRingMaterialNoise(point.xz/scale,uPhase+47.)*2.-1.)*.24;
+  vec2 slope=radial*sr+tangent*st;vec3 normal=normalize(vec3(slope.x,.8,slope.y));
+  float nL=dot(normal,uLight);if(nL<0.){normal=-normal;nL=-nL;}
+  return nL*(power+1.)/6.283185307179586*pow(max(0.,dot(reflect(-uLight,normal),-ray)),power);
+}
+// A filtered body-fixed optical material at the absorption-weighted centroid.
+// It does not create individual grains or alter density/solar transport.
+void naturalRingMaterial(vec3 point,vec3 ray,float footprint,out float response,out float albedo){
+  float coarse=1.-smoothstep(.5,1.5,footprint/384.),fine=1.-smoothstep(.5,1.5,footprint/96.);
+  float w0=.12*coarse,w1=.08*fine,base=naturalRingPhase(dot(ray,uLight));
+  if(coarse==0.){response=base;albedo=.85;return;}
+  response=base*(1.-w0-w1)+w0*naturalRingFlake(point,ray,384.,16.);
+  if(fine>0.)response+=w1*naturalRingFlake(point,ray,96.,28.);
+  albedo=.70+.30*(.5+(naturalRingMaterialNoise(point.xz/384.,uPhase+83.)-.5)*coarse);
+}
+
+// Positive pixel-cone quadrature over the same body-fixed point density that
+// admits optical grains. Average T/C, never exp(average optical depth).
+const float ringPixelNodes8[8]=float[](0.48014492824876814,0.39833323870681342,0.26276620495816450,0.091717321247824890,-0.091717321247824890,-0.26276620495816450,-0.39833323870681342,-0.48014492824876814);
+const float ringPixelWeights8[8]=float[](0.050614268145188393,0.11119051722668723,0.15685332293894369,0.18134189168918100,0.18134189168918100,0.15685332293894369,0.11119051722668723,0.050614268145188393);
+const float ringPixelNodes16[16]=float[](0.49470046749582497,0.47228751153661630,0.43281560119391588,0.37770220417750150,0.30893812220132189,0.22900838882861368,0.14080177538962946,0.047506254918818720,-0.047506254918818720,-0.14080177538962946,-0.22900838882861368,-0.30893812220132189,-0.37770220417750150,-0.43281560119391588,-0.47228751153661630,-0.49470046749582497);
+const float ringPixelWeights16[16]=float[](0.013576229705875926,0.031126761969323888,0.047579255841246448,0.062314485627766973,0.074797994408288410,0.084578259697501212,0.091301707522461806,0.094725305227534237,0.094725305227534237,0.091301707522461806,0.084578259697501212,0.074797994408288410,0.062314485627766973,0.047579255841246448,0.031126761969323888,0.013576229705875926);
+float naturalRingLinearRadiance(float alpha,float solarPower,float response,float albedo){
+  return ${NATURAL_RING_OPTICS.albedo}*albedo*(${NATURAL_RING_OPTICS.ambientRadiance}*alpha+${NATURAL_RING_OPTICS.incidentIrradiance.toPrecision(17)}*response*solarPower);
+}
+float naturalRingExpRelative(float z){
+  // Used only for abs(z)<.05: the coincident-slope limit avoids cancellation.
+  return 1.-z*.5+z*z/6.-z*z*z/24.+z*z*z*z/120.;
+}
+// Observer-only artistic projected coverage of the unresolved far medium.
+// The original density, Sun transfer, endpoints and near contribution stay intact.
+float naturalRingNearHandoff(vec3 origin){
+  float radial=length(origin.xz)*uBodyRadius;
+  float radialDistance=max(max(${NATURAL_RING.inner}*uBodyRadius-radial,radial-${NATURAL_RING.outer}*uBodyRadius),0.);
+  float verticalDistance=max(abs(origin.y)*uBodyRadius-${NATURAL_RING.halfHeight.toFixed(1).replace(/\.0$/,'.')},0.);
+  float distanceToLayer=length(vec2(radialDistance,verticalDistance));
+  float handoff=1.-smoothstep(${NATURAL_RING_GRAIN_LOD.fadeStart.toFixed(1).replace(/\.0$/,'.')},${NATURAL_RING_GRAIN_LOD.fadeEnd.toFixed(1).replace(/\.0$/,'.')},distanceToLayer);
+  return handoff;
+}
+bool naturalRingPixelColumn(vec3 origin,vec3 ray,vec3 rayDx,vec3 rayDy,float minimum,float maximum,
+  out float alpha,out vec3 radianceShare,out float nearest,out float blend){
+  alpha=0.;radianceShare=vec3(0.);nearest=1.e25;blend=0.;
+  float muEye=abs(ray.y),muSun=abs(uLight.y);
+  if(muEye==0.||muSun==0.)return false;
+  float planeDistance=-origin.y/ray.y,halfLayer=${NATURAL_RING.halfHeight.toFixed(1)}/uBodyRadius;
+  if(planeDistance<=0.)return false;
+  vec3 planePoint=origin+ray*planeDistance;
+  float radius=length(planePoint.xz);
+  if(radius<=${NATURAL_RING.inner}||radius>=${NATURAL_RING.outer})return false;
+  vec3 planeDx=planeDistance*(rayDx-ray*(rayDx.y/ray.y)),planeDy=planeDistance*(rayDy-ray*(rayDy.y/ray.y));
+  vec2 radial=planePoint.xz/radius;
+  float width=(abs(dot(radial,planeDx.xz))+abs(dot(radial,planeDy.xz)))*uBodyRadius;
+  float quarterPeriod=0.0027196652777385921*uBodyRadius*.25;
+  if(width<=quarterPeriod)return false;
+  float viewWalk=${(2*NATURAL_RING.halfHeight).toFixed(1)}*abs(dot(radial,ray.xz))/muEye;
+  float sunWalk=${(2*NATURAL_RING.halfHeight).toFixed(1)}*abs(dot(radial,uLight.xz))/muSun;
+  float thinRatio=(viewWalk+sunWalk)/width;
+  if(thinRatio>=.3)return false;
+  float minMu=muEye-.5*(abs(rayDx.y)+abs(rayDy.y));
+  if(minMu<=0.)return false;
+  float distanceSpan=planeDistance*.5*(abs(rayDx.y)+abs(rayDy.y))/muEye;
+  float lo=planeDistance-halfLayer/muEye,hi=planeDistance+halfLayer/muEye;
+  if(lo-distanceSpan-halfLayer/minMu<=minimum||hi+distanceSpan+halfLayer/minMu>=maximum)return false;
+  // The approximation owns complete thin columns only. Annular/foreground
+  // edge pixels retain the original finite ray integral.
+  float support=.5*(length(planeDx.xz)+length(planeDy.xz))*uBodyRadius+viewWalk*.5;
+  if(min(radius-${NATURAL_RING.inner},${NATURAL_RING.outer}-radius)*uBodyRadius<=support)return false;
+  if(lo*uBodyRadius<=${NATURAL_RING.fadeEnd.toFixed(1)})return false;
+  blend=smoothstep(quarterPeriod,2.*quarterPeriod,width)*(1.-smoothstep(.2,.3,thinRatio));
+  if(blend<=0.)return false;
+  float nearHandoff=naturalRingNearHandoff(origin);
+  int level=width>1.5*0.0027196652777385921*uBodyRadius?16:8;
+  float transmission=0.;vec3 radiance=vec3(0.);
+  float materialFootprint=max(length(planeDx.xz),length(planeDy.xz))*uBodyRadius;
+  for(int rowIndex=0;rowIndex<16;rowIndex++){
+    if(rowIndex>=level)break;
+    float oy=level==16?ringPixelNodes16[rowIndex]:ringPixelNodes8[rowIndex];
+    float wy=level==16?ringPixelWeights16[rowIndex]:ringPixelWeights8[rowIndex];
+    for(int columnIndex=0;columnIndex<16;columnIndex++){
+      if(columnIndex>=level)break;
+      float ox=level==16?ringPixelNodes16[columnIndex]:ringPixelNodes8[columnIndex];
+      float wx=level==16?ringPixelWeights16[columnIndex]:ringPixelWeights8[columnIndex];
+      vec3 qRay=normalize(ray+ox*rayDx+oy*rayDy);
+      float qDistance=-origin.y/qRay.y;vec3 qPoint=origin+qRay*qDistance;
+      float sigmaColumn=naturalRingSigma(vec3(qPoint.x,0.,qPoint.z))*${(NATURAL_RING.halfHeight*16/15).toPrecision(17)};
+      float qMu=abs(qRay.y),qT=exp(-sigmaColumn/qMu),solarPower;
+      if(qRay.y*uLight.y<0.)solarPower=(1.-exp(-sigmaColumn*(1./qMu+1./muSun)))/(1.+qMu/muSun);
+      else{
+        float slope=sigmaColumn*(1./qMu-1./muSun);
+        // Only the coincident-slope limit uses exprel: the difference of
+        // nonpositive exponentials avoids inf*0 for grazing solar columns.
+        if(abs(slope)<.05)solarPower=exp(-sigmaColumn/muSun)*(sigmaColumn/qMu)*naturalRingExpRelative(slope);
+        else solarPower=(exp(-sigmaColumn/muSun)-qT)/(1.-qMu/muSun);
+      }
+      float along=dot(qPoint,uLight);
+      if(along<0.&&dot(qPoint,qPoint)-along*along<1.)solarPower=0.;
+      float response,albedo;naturalRingMaterial(qPoint*uBodyRadius,qRay,materialFootprint,response,albedo);
+      float weight=wx*wy;
+      float coverage=mix(1.,abs(qRay.y),nearHandoff);
+      // This path admits only complete columns beyond 1800L: all is far.
+      float displayT=coverage<1.?1.-coverage*(1.-qT):qT;
+      transmission+=weight*displayT;radiance+=weight*coverage*naturalRingLinearRadiance(1.-qT,solarPower,response,albedo)*naturalRingArtTint(length(qPoint.xz),uPhase,width/uBodyRadius);
+    }
+  }
+  alpha=1.-transmission;radianceShare=alpha>0.?radiance/alpha:vec3(0.);nearest=lo;
+  return true;
+}
+float naturalRingFiniteColumn(vec3 origin,vec3 ray,float minimum,float maximum,bool resolvedNear,
+  out float nearest,out vec3 radianceShare){
+  nearest=1.e25;radianceShare=vec3(0.);vec4 intervals;
+  int count=naturalRingIntervals(origin,ray,minimum,maximum,intervals);
+  if(count==0)return 0.;nearest=intervals.x;
+  float transmission=1.,solarPower=0.;vec3 centroidSum=vec3(0.);
+  float coverage=mix(1.,abs(ray.y),naturalRingNearHandoff(origin)),nearAbsorption=0.,nearSolar=0.;
+  for(int segment=0;segment<2;segment++){
+    if(segment>=count)break;
+    vec2 span=segment==0?intervals.xy:intervals.zw;
+    for(int i=0;i<${NATURAL_RING_OPTICS.viewSteps};i++){
+      float a=float(i)/${NATURAL_RING_OPTICS.viewSteps.toFixed(1)},b=float(i+1)/${NATURAL_RING_OPTICS.viewSteps.toFixed(1)};
+      float start=span.x+(span.y-span.x)*a*a*a,end=span.x+(span.y-span.x)*b*b*b;
+      float t=(start+end)*.5;vec3 point=origin+ray*t;
+      float sigma=naturalRingSigma(point);
+      float nearWeight=resolvedNear?1.-smoothstep(${NATURAL_RING.fadeStart.toFixed(1)},${NATURAL_RING.fadeEnd.toFixed(1)},t*uBodyRadius):0.;
+      float grainWeight=uNaturalRingGrainResolved?${NATURAL_RING_GRAIN_LOD.share}*(1.-smoothstep(${NATURAL_RING_GRAIN_LOD.fadeStart.toFixed(1)},${NATURAL_RING_GRAIN_LOD.fadeEnd.toFixed(1)},t*uBodyRadius)):0.;
+      sigma*=1.-${NATURAL_RING_COARSE_COLUMN.toPrecision(17)}*nearWeight-grainWeight;
+      float absorbed=1.-exp(-sigma*(end-start)*uBodyRadius);
+      float weight=transmission*absorbed;
+      float sunTransmission=naturalRingSunTransmission(point);
+      solarPower+=weight*sunTransmission;
+      if(coverage<1.){
+        // Split this existing constant-sigma cell exactly at 700L. No new
+        // density/Sun queries, sample positions, endpoints or loop iterations.
+        float nearLength=max(0.,min(end,${NATURAL_RING_GRAIN_LOD.fadeEnd.toFixed(1).replace(/\.0$/,'.')}/uBodyRadius)-start);
+        float nearWeight=transmission*(1.-exp(-sigma*nearLength*uBodyRadius));
+        nearAbsorption+=nearWeight;nearSolar+=nearWeight*sunTransmission;
+      }
+      centroidSum+=weight*point;transmission*=1.-absorbed;
+      // Remaining opacity/solar-column error <=1e-4. The filtered flake
+      // response is reconstructed once after integration, not sampled 32 times.
+      if(transmission<${NATURAL_RING_OPTICS.tailTransmission})break;
+    }
+    if(transmission<${NATURAL_RING_OPTICS.tailTransmission})break;
+  }
+  float alpha=1.-transmission;
+  if(alpha>0.){
+    vec3 weightedPoint=centroidSum/alpha,physicalPoint=weightedPoint*uBodyRadius;
+    // Derivatives of the actual reconstructed body point, including its
+    // grazing ray/column mapping; no fixed screen-space grain overlay.
+    vec2 dx=dFdx(physicalPoint.xz),dy=dFdy(physicalPoint.xz);
+    float xx=dot(dx,dx),xy=dot(dx,dy),yy=dot(dy,dy);
+    float footprint=sqrt(.5*(xx+yy+sqrt((xx-yy)*(xx-yy)+4.*xy*xy)));
+    float response,albedo;naturalRingMaterial(physicalPoint,ray,footprint,response,albedo);
+    float radiance=naturalRingLinearRadiance(alpha,solarPower,response,albedo);
+    vec2 radial=normalize(physicalPoint.xz);float radialFootprint=abs(dot(radial,dx))+abs(dot(radial,dy));
+    if(coverage<1.){
+      // Positive mixture: original near transfer + covered/uncovered far.
+      // Material reconstruction stays at the original absorption centroid.
+      float nearRadiance=naturalRingLinearRadiance(nearAbsorption,nearSolar,response,albedo);
+      radiance=nearRadiance+coverage*(radiance-nearRadiance);
+      alpha=nearAbsorption+coverage*(alpha-nearAbsorption);
+    }
+    radianceShare=alpha>0.?naturalRingArtTint(length(weightedPoint.xz),uPhase,radialFootprint/uBodyRadius)*radiance/alpha:vec3(0.);
+  }
+  return alpha;
+}
+float naturalRingColumn(vec3 origin,vec3 ray,float minimum,float maximum,bool resolvedNear,
+  out float nearest,out vec3 radianceShare){
+  // Derivatives are evaluated before any divergent interval/edge return.
+  vec3 rayDx=dFdx(ray),rayDy=dFdy(ray);
+  // Keep the finite integral on every lane so its material derivatives remain
+  // coherent at filtered/unfiltered boundaries. The thin pixel cone adds
+  // 64/256 density queries; this is filtering, not a GPU cost reduction.
+  vec3 pointShare;float pointAlpha=naturalRingFiniteColumn(origin,ray,minimum,maximum,resolvedNear,nearest,pointShare);
+  vec3 coneShare;float coneAlpha,coneNearest,blend;
+  if(!naturalRingPixelColumn(origin,ray,rayDx,rayDy,minimum,maximum,coneAlpha,coneShare,coneNearest,blend)){radianceShare=pointShare;return pointAlpha;}
+  if(blend>=1.){nearest=coneNearest;radianceShare=coneShare;return coneAlpha;}
+  float alpha=mix(pointAlpha,coneAlpha,blend);
+  radianceShare=alpha>0.?mix(pointAlpha*pointShare,coneAlpha*coneShare,blend)/alpha:vec3(0.);return alpha;
+}
+
+`;
+
+/** Same finite Sun transport for ordinary near-grain geometry. The caller owns
+ * uRadius/uRingPhase and supplies body-local normalized positions. */
+export const NATURAL_RING_SURFACE_LIGHT_GLSL=`
+#define uBodyRadius uRadius
+#define uPhase uRingPhase
+${NATURAL_RING_GLSL}
+#undef uBodyRadius
+#undef uPhase
 `;

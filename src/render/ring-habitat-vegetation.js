@@ -1,11 +1,14 @@
 import * as THREE from 'three';
 import {hashSeed} from '../random.js';
+import {RING_HABITAT_RIVER_BANK_DISTANCE} from '../ring-habitat-field.js';
 import {sampleRingHabitatTop as sampleTop} from '../ring-habitat-sampling.js';
+import {createRingHabitatLatticeWorkspace,clearRingHabitatLatticeWorkspace,sampleCanonicalTop} from '../ring-habitat-regions.js';
 import {RING_HABITAT_SHADOW_GLSL,createRingHabitatShadowUniforms} from './ring-habitat-shadow-receiver.js';
 
 const CAPACITY=4096,PITCH=48,TILE_CELLS=10,RANGE=1536,MAX_HEIGHT=40,TAU=Math.PI*2;
 const JITTER=.46;
 const COMPANION_FADE_START=240,COMPANION_FADE_END=320,COMPANION_OFFSET=18;
+export const RING_HABITAT_VEGETATION_PREPARE_RADIUS_L=RANGE+TILE_CELLS*PITCH+COMPANION_OFFSET;
 // A 48-unit near tile bounds camera displacement by sqrt(2)*24. Its disk
 // includes the complete 320-unit fade plus the 18-unit companion root offset.
 // For producer terrain: inner>=97,266 and spacing>=47.9981. Counting lattice
@@ -25,6 +28,7 @@ const HIGH_DISTANCE_START=140,HIGH_DISTANCE_END=240;
 // Both visible foliage and its shadow use this exact alpha decision. Maps are
 // borrowed from the caller; the alpha atlas stores opacity in its red channel.
 export const RING_HABITAT_FOLIAGE_GLSL=/* glsl */`
+#ifdef HABITAT_FOLIAGE_MAP
 uniform bool uHasHabitatFoliage;
 uniform sampler2D uHabitatFoliageColor,uHabitatFoliageAlpha;
 uniform vec4 uHabitatFoliageUV;
@@ -33,6 +37,9 @@ bool habitatFoliageMask(vec3 uv){
   if(!uHasHabitatFoliage||uv.z<.5)return true;
   return texture(uHabitatFoliageAlpha,habitatFoliageTexcoord(uv)).r>=.30;
 }
+#else
+bool habitatFoliageMask(vec3 uv){return true;}
+#endif
 `;
 // Shared verbatim by the lit and vegetation-shadow passes. Return only a
 // root-relative offset, so the shadow owner can subtract its origin first.
@@ -68,7 +75,7 @@ vec3 habitatTreeNormal(vec3 normal,vec3 position,vec3 root,vec4 shape){
 }
 `;
 const VERTEX=/* glsl */`
-in vec3 iRoot,iGroundNormal;
+in vec3 iRoot,iGroundNormal,iShadowRoot;
 in vec4 iShape;
 in float treePart;
 in vec3 iShadowCoverage;
@@ -78,7 +85,7 @@ uniform mat3 uBodyToWorld,uViewRotation;
 uniform vec3 uBodyCenter,uLight,uCameraLocal;
 
 out vec3 vNormal;
-out vec3 vBodyPoint,vGeometricNormal;
+out vec3 vBodyPoint,vShadowRelative,vGeometricNormal;
 out vec3 vTreePoint;
 out vec3 vTreeUV;
 out vec3 vViewDirection;
@@ -94,6 +101,7 @@ void main(){
   vNormal=habitatTreeNormal(normal,position,iRoot,iShape);
   vGeometricNormal=habitatTreeNormal(geometricNormal,position,iRoot,iShape);
   vBodyPoint=iRoot+localVertex;
+  vShadowRelative=iShadowRoot+localVertex;
   vViewDirection=(uCameraLocal-iRoot)-localVertex;
   vTreePoint=position*iShape.x;vAge=(iShape.x-20.)/20.;
   vTreeUV=treeUV;
@@ -108,7 +116,7 @@ const FRAGMENT=/* glsl */`
 precision highp float;
 uniform vec3 uLight,uFoliage;
 in vec3 vNormal;
-in vec3 vBodyPoint,vGeometricNormal;
+in vec3 vBodyPoint,vShadowRelative,vGeometricNormal;
 in vec3 vTreePoint;
 in vec3 vTreeUV;
 in vec3 vViewDirection;
@@ -127,17 +135,20 @@ void main(){
   float lodSample=fract(sin(dot(gl_FragCoord.xy,vec2(39.346,11.135)))*47453.5453);
   if(lodSample<vLodInterval.x||lodSample>=vLodInterval.y)discard;
   if(!habitatFoliageMask(vTreeUV))discard;
-  float visibility=habitatVegetationVisibility(vBodyPoint,normalize(vGeometricNormal));
+  float visibility=uVegetationShadowTriangleAware>.5?habitatVegetationVisibilityRelative(vShadowRelative,normalize(vGeometricNormal))
+    :habitatVegetationVisibility(vBodyPoint,normalize(vGeometricNormal));
   vec3 normal=normalize(vNormal);
   float ndl=max(dot(normal,uLight),0.),light=ndl*visibility;
   vec3 foliage=uFoliage*mix(vec3(.98,1.05,.86),vec3(.88,.94,1.02),vAge)
     *(.94+vVariation*.10)*(.93+vHeight*.08);
+  #ifdef HABITAT_FOLIAGE_MAP
   if(uHasHabitatFoliage&&vTreeUV.z>.5){
     vec3 photograph=texture(uHabitatFoliageColor,habitatFoliageTexcoord(vTreeUV)).rgb;
     float luminance=dot(photograph,vec3(.2126,.7152,.0722));
     vec3 tint=clamp(photograph/(luminance+.04),vec3(.65),vec3(1.35));
     foliage*=mix(vec3(1.),tint,.40)*(.82+.36*smoothstep(.015,.22,luminance));
   }
+  #endif
   // Longitudinal bark flutes and fine cross grain use tree-local scene units.
   // Filter their amplitude before they become subpixel, with no bitmap or
   // camera-relative material field. Needle sprays stay low contrast.
@@ -338,6 +349,33 @@ function createTreeGeometry(detail,instances,foliageAspect){
     }
   };
 
+  const branchCore=(endX,endY,endZ,y,spread)=>{
+    // Five actual3D twig sprays replace the opaque core's20triangles.
+    // Each four-face tetrahedral envelope folds the complete twig rectangle;
+    // visible and shadow holes come from the existing shared atlas alpha.
+    frame(endX,endY-y,endZ);
+    const stem=axis.clone(),lateral=right.clone();
+    const faces=[[0,2,1],[0,3,2],[0,1,3],[1,2,3]],uv=[[0,0],[1,0],[1,1],[0,1]],rolls=[-.65,.45,-.10,.80,-.50];
+    for(let spray=0;spray<5;spray++){
+      const fraction=.12+spray*.16,offset=(spray%2?1:-1)*spread*.08;
+      const cx=endX*fraction+lateral.x*offset,cy=y+(endY-y)*fraction+lateral.y*offset,cz=endZ*fraction+lateral.z*offset;
+      const splay=(spray%2?1:-1)*(.22+spray*.035),co=Math.cos(splay),si=Math.sin(splay);
+      frame(stem.x*co+lateral.x*si,stem.y*co+lateral.y*si,stem.z*co+lateral.z*si);
+      const roll=rolls[spray],cr=Math.cos(roll),sr=Math.sin(roll);
+      reference.copy(right);right.multiplyScalar(cr).addScaledVector(forward,sr);forward.multiplyScalar(cr).addScaledVector(reference,-sr);
+      const length=spread*.38*(1.-spray*.10),width=length*foliageAspect,depth=width*.18;
+      const vertices=[[-width,-length,-depth],[width,-length,depth],[width,length,-depth],[-width,length,depth]];
+      for(const v of vertices){
+        const x=v[0],l=v[1],z=v[2];v[0]=cx+right.x*x+axis.x*l+forward.x*z;v[1]=cy+right.y*x+axis.y*l+forward.y*z;v[2]=cz+right.z*x+axis.z*l+forward.z*z;
+      }
+      for(const f of faces){
+        const A=vertices[f[0]],B=vertices[f[1]],C=vertices[f[2]];
+        triangle(A[0],A[1],A[2],B[0],B[1],B[2],C[0],C[1],C[2],1);
+        const start=uvs.length-9;for(let i=0;i<3;i++){const at=start+i*3;uvs[at]=uv[f[i]][0];uvs[at+1]=uv[f[i]][1];uvs[at+2]=1;}
+      }
+    }
+  };
+
   // Low silhouettes keep an opaque connected inner crown. Overlapping closed
   // branch-wheel lobes supply the outer mass, true notches and stepped edges;
   // these are decorative geometry, not a branch-growth or collision model.
@@ -346,7 +384,14 @@ function createTreeGeometry(detail,instances,foliageAspect){
     const heights=[.235,.345,.455,.565,.675,.785,.89];
     const sourceHeights=[.18,.27,.37,.48,.59,.70,.80,.89,.96];
     const sourceRadii=[.11,.205,.195,.17,.148,.113,.085,.055,.018];
-    const ring=new Float64Array(36);
+    // Same 28 boughs and 24 triangles per bough. A closed seven-point
+    // forked envelope spends the former round tube's budget on real terminal
+    // notches. No alpha cards, noise shading, extra instances or moving detail.
+    const profile=[[0,.01],[-.56,.48],[-.40,.94],[-.12,.65],[.08,1.07],[.23,.68],[.59,.83]];
+    const contour=profile.map(([across,along])=>new THREE.Vector2(across,along));
+    if(THREE.ShapeUtils.isClockWise(contour))contour.reverse();
+    const faces=THREE.ShapeUtils.triangulateShape(contour,[]),count=contour.length;
+    const ring=new Float64Array(count*6);
     for(let level=0;level<heights.length;level++){
       const y=heights[level];let section=0;
       while(section<sourceHeights.length-2&&sourceHeights[section+1]<y)section++;
@@ -358,21 +403,25 @@ function createTreeGeometry(detail,instances,foliageAspect){
         const dx=Math.cos(angle),dz=Math.sin(angle),reach=radius*(.92+.14*h);
         const cy=y+(cellHash(level,member,0x27b591,53)-.5)*.025;
         const depth=(.052-.014*level/6)*(.90+.20*cellHash(level,member,0x27b591,71));
-        for(let section=0;section<2;section++)for(let side=0;side<6;side++){
-          const theta=side*TAU/6,along=section?.72:.25;
-          const across=Math.cos(theta)*reach*(section?.66:.45),vertical=Math.sin(theta)*depth*(section?1.:.87);
-          const index=(section*6+side)*3;
+        for(let i=0;i<count;i++)for(let side=0;side<2;side++){
+          const across=contour[i].x*reach,along=contour[i].y;
+          const thickness=depth*(1.-along*.32),index=(side*count+i)*3;
           ring[index]=dx*reach*along-dz*across;
-          ring[index+1]=cy+(section?-.025:.018)+vertical;
+          ring[index+1]=cy+.018-.063*along+(side?1:-1)*thickness;
           ring[index+2]=dz*reach*along+dx*across;
         }
-        const inside=[dx*reach*.01,cy+.025,dz*reach*.01],tip=[dx*reach*1.04,cy-.045,dz*reach*1.04];
-        for(let side=0;side<6;side++){
-          const next=(side+1)%6,a=side*3,b=next*3,A=(6+side)*3,B=(6+next)*3;
-          triangle(ring[a],ring[a+1],ring[a+2],ring[A],ring[A+1],ring[A+2],ring[B],ring[B+1],ring[B+2],1);
-          triangle(ring[a],ring[a+1],ring[a+2],ring[B],ring[B+1],ring[B+2],ring[b],ring[b+1],ring[b+2],1);
-          triangle(inside[0],inside[1],inside[2],ring[a],ring[a+1],ring[a+2],ring[b],ring[b+1],ring[b+2],1);
-          triangle(tip[0],tip[1],tip[2],ring[B],ring[B+1],ring[B+2],ring[A],ring[A+1],ring[A+2],1);
+        for(const face of faces){
+          let [ia,ib,ic]=face;
+          const a=contour[ia],b=contour[ib],c=contour[ic];
+          if((b.x-a.x)*(c.y-a.y)-(b.y-a.y)*(c.x-a.x)<0){const swap=ib;ib=ic;ic=swap;}
+          const a0=ia*3,b0=ib*3,c0=ic*3,a1=(count+ia)*3,b1=(count+ib)*3,c1=(count+ic)*3;
+          triangle(ring[a1],ring[a1+1],ring[a1+2],ring[b1],ring[b1+1],ring[b1+2],ring[c1],ring[c1+1],ring[c1+2],1);
+          triangle(ring[a0],ring[a0+1],ring[a0+2],ring[c0],ring[c0+1],ring[c0+2],ring[b0],ring[b0+1],ring[b0+2],1);
+        }
+        for(let i=0;i<count;i++){
+          const j=(i+1)%count,a=i*3,b=j*3,A=(count+i)*3,B=(count+j)*3;
+          triangle(ring[A],ring[A+1],ring[A+2],ring[a],ring[a+1],ring[a+2],ring[b],ring[b+1],ring[b+2],1);
+          triangle(ring[A],ring[A+1],ring[A+2],ring[b],ring[b+1],ring[b+2],ring[B],ring[B+1],ring[B+2],1);
         }
       }
     }
@@ -383,7 +432,7 @@ function createTreeGeometry(detail,instances,foliageAspect){
   // the far model instead closes its mass with overlapping branch-wheel lobes.
   limb(0,0,0,0,.985,0,.017,.0025,detail===2?6:detail===1?5:4);
   if(detail===0)lowWhorledCrown();
-  else crownMass(detail===1?7:6,10,detail===1?.42:.34);
+  else if(foliageAspect===null)crownMass(detail===1?7:6,10,detail===1?.42:.34);
   // Keep the existing branch/spray counts, but arrange real limbs into uneven
   // groups instead of a uniformly rising spiral. Each group has an asymmetric
   // opening; shorter terminal sprays leave gaps between neighbouring groups.
@@ -405,6 +454,7 @@ function createTreeGeometry(detail,instances,foliageAspect){
     const bend=(.024+(1-y)*.055)*(.70+.60*cellHash(branch,0,0x537bf1,43));
     const endX=dx*spread,endY=y-bend,endZ=dz*spread;
     limb(0,y,0,endX,endY,endZ,.0045*(1-y)+.0015,.001,detail===2?4:3);
+    if(foliageAspect!==null&&member===0&&(detail===1||groupIndex===0||groupIndex===1||groupIndex===3||groupIndex===4||groupIndex===6||groupIndex===8))branchCore(endX,endY,endZ,y,spread);
     const clusters=detail===2?6:3;
     for(let cluster=0;cluster<clusters;cluster++){
       if(detail===1&&cluster===2&&branch%2)continue;
@@ -435,6 +485,7 @@ function createTreeGeometry(detail,instances,foliageAspect){
   geometry.setAttribute('geometricNormal',new THREE.Float32BufferAttribute(geometricNormals,3));
   geometry.setAttribute('treePart',new THREE.Float32BufferAttribute(parts,1));
   geometry.setAttribute('treeUV',new THREE.Float32BufferAttribute(uvs,3));
+  geometry.setAttribute('iShadowRoot',new THREE.InstancedBufferAttribute(new Float32Array(CAPACITY*3),3).setUsage(THREE.DynamicDrawUsage));
   geometry.setAttribute('iRoot',instances.root);geometry.setAttribute('iGroundNormal',instances.normal);geometry.setAttribute('iShape',instances.shape);
   geometry.setAttribute('iShadowCoverage',new THREE.InstancedBufferAttribute(new Uint8Array(CAPACITY*3),3,true).setUsage(THREE.DynamicDrawUsage));
   geometry.instanceCount=0;return geometry;
@@ -445,19 +496,21 @@ function createTreeGeometry(detail,instances,foliageAspect){
  * Shadow casters borrow the same packed LOD geometry and coverage records;
  * this module owns those wrappers and releases all resources on dispose.
  */
-export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null}={}){
+export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null,terrainRegistry=null}={}){
   const group=new THREE.Group();group.name='Decorative inner-ring vegetation';group.visible=false;
   const frame=new THREE.Matrix3(),cameraLocal=new THREE.Vector3(),point=new THREE.Vector3(),normal=new THREE.Vector3(),faceNormal=new THREE.Vector3();
   group.userData.cameraLocal=cameraLocal; // Borrowed; updated in place, retained after dispose.
   const bestPoint=new THREE.Vector3(),bestNormal=new THREE.Vector3(),bestFaceNormal=new THREE.Vector3();
+  const river={distance:0,progressL:0,tangentX:0,tangentY:0};
   const surfaceInfo={rockCoverage:0};
   const foliageUniforms={uHasHabitatFoliage:{value:foliageMaterial!==null},uHabitatFoliageColor:{value:foliageMaterial?foliageMaterial.color:null},uHabitatFoliageAlpha:{value:foliageMaterial?foliageMaterial.alpha:null},uHabitatFoliageUV:{value:new THREE.Vector4().fromArray(foliageMaterial?foliageMaterial.uvRect:[0,0,1,1])}};
   group.userData.foliageUniforms=foliageUniforms;
   const foliageAspect=foliageMaterial?(foliageMaterial.uvRect[2]-foliageMaterial.uvRect[0])*foliageMaterial.color.image.width/((foliageMaterial.uvRect[3]-foliageMaterial.uvRect[1])*foliageMaterial.color.image.height):null;
-  const active=new Int32Array(32),meshes=[],shadowMeshes=[];
+  const active=new Int32Array(32),fieldActive=new Uint8Array(32),fieldLeases=new Array(32).fill(null),meshes=[],shadowMeshes=[];
   // Only the receiver's namespace is borrowed. Body uniforms use normalized
   // lengths elsewhere and must never replace the tree's scene-unit records.
   const receiver=createRingHabitatShadowUniforms();
+  const shadowAnchor=new THREE.Vector3(NaN,NaN,NaN),shadowRootVersions=new Int32Array(3).fill(-1);
   if(shadowUniforms)for(const name in shadowUniforms)if(name.startsWith('uVegetationShadow'))receiver[name]=shadowUniforms[name];
   group.userData.lodMeshes=meshes;group.userData.shadowMeshes=shadowMeshes;group.userData.shadowMesh=null;
   // Actual caster sources are these same packed render geometries, borrowed by
@@ -470,8 +523,25 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
   let master=null,uniforms=null,disposed=false,activeCount=0,masterCount=0,primaryCount=0,masterRevision=0;
   const queues=[],counts=new Int32Array(3),changed=new Uint8Array(3),packedRevision=new Int32Array(3).fill(-1);
   let lastGroups=null,lastId=null,lastPhase=NaN,lastTheme=null,lastClimate=-1,lastCeiling=NaN,lastDensity=NaN,lastInner=NaN,lastTileX=NaN,lastTileY=NaN,lastNearX=NaN,lastNearY=NaN,seed=0,companionSeed=0;
-  const stats={rebuilds:0,activePatches:0,instances:0,primaryInstances:0,companionInstances:0,lodInstances:[0,0,0]};group.userData.stats=stats;
+  let canonicalTerrain=false,lastTerrainRevision,retainedFields=0,latticeWork=null;
+  const stats={rebuilds:0,activePatches:0,instances:0,primaryInstances:0,companionInstances:0,lodInstances:[0,0,0],shadowAnchorUploads:0};group.userData.stats=stats;
+  group.userData.updateShadowAnchor=origin=>{
+    if(disposed)return;
+    const moved=!shadowAnchor.equals(origin);
+    for(let detail=0;detail<meshes.length;detail++){
+      const geometry=meshes[detail].geometry,roots=geometry.attributes.iRoot,relative=geometry.attributes.iShadowRoot;
+      if(!moved&&shadowRootVersions[detail]===roots.version)continue;
+      const source=roots.array,target=relative.array;
+      // Preserve the visual/caster contract: subtract in double from the
+      // actual uploaded roots, then round once into this relative buffer.
+      for(let i=0;i<geometry.instanceCount;i++){const at=i*3;target[at]=source[at]-origin.x;target[at+1]=source[at+1]-origin.y;target[at+2]=source[at+2]-origin.z;}
+      relative.needsUpdate=true;shadowRootVersions[detail]=roots.version;stats.shadowAnchorUploads++;
+    }
+    shadowAnchor.copy(origin);
+  };
+  const releaseFields=()=>{if(!retainedFields)return;clearRingHabitatLatticeWorkspace(latticeWork);for(let i=0;i<fieldLeases.length;i++){const lease=fieldLeases[i];if(lease){lease.release();fieldLeases[i]=null;}}retainedFields=0;};
   const clear=()=>{
+    releaseFields();
     group.visible=false;stats.instances=0;stats.primaryInstances=0;stats.companionInstances=0;masterCount=0;primaryCount=0;
     for(let i=0;i<meshes.length;i++){meshes[i].geometry.instanceCount=0;shadowMeshes[i].geometry.instanceCount=0;stats.lodInstances[i]=0;}
   };
@@ -482,7 +552,8 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
     const shared={...receiver,...foliageUniforms,uBodyToWorld:{value:new THREE.Matrix3()},uViewRotation:{value:new THREE.Matrix3()},uBodyCenter:{value:new THREE.Vector3()},uLight:{value:new THREE.Vector3()},uCameraLocal:{value:cameraLocal},uFoliage:{value:new THREE.Color()},uPixelAngle:{value:.001},uFadeRange:{value:new THREE.Vector2(FADE_START,FADE_END)}};
     for(let detail=0;detail<3;detail++){
       const g=createTreeGeometry(detail,createInstances(),foliageAspect),u={...shared};
-      const material=new THREE.ShaderMaterial({vertexShader:VERTEX,fragmentShader:FRAGMENT,uniforms:u,glslVersion:THREE.GLSL3,depthWrite:true,depthTest:true});
+      const material=new THREE.ShaderMaterial({vertexShader:VERTEX,fragmentShader:FRAGMENT,uniforms:u,
+        defines:foliageMaterial?{HABITAT_FOLIAGE_MAP:1}:{},glslVersion:THREE.GLSL3,depthWrite:true,depthTest:true});
       const m=new THREE.Mesh(g,material);m.frustumCulled=false;m.renderOrder=2;meshes.push(m);group.add(m);queues.push(new Int32Array(CAPACITY));
       // Shadow views share static tree vertices, but borrow the FULL master
       // roots/shapes, never a camera-dependent packed render buffer.
@@ -545,18 +616,30 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
       if(weightsChanged)g.attributes.iShadowCoverage.needsUpdate=true;
     }
   };
-  const plant=(groups,ecology,inner,angle,axis,wrapped,row,treeSeed,count)=>{
+  const plant=(body,groups,ecology,inner,angle,axis,wrapped,row,treeSeed,count)=>{
     const roots=master.root.array,groundNormals=master.normal.array,shapes=master.shape.array;
-    let bestRadius=Infinity,found=false,bestRockCoverage=0;
+    let bestRadius=Infinity,found=false,bestRockCoverage=0,bestIndex=-1,bestX=0,bestY=0;
     for(let i=0;i<activeCount;i++){
       const patch=groups[active[i]];
-      if(!sampleTop(patch,angle,axis,point,normal,faceNormal,surfaceInfo))continue;
+      let sampled,sampleX=0,sampleY=0;
+      if(canonicalTerrain){
+        const phi=angle+Math.round(((patch.minAngle+patch.maxAngle)*.5-angle)/TAU)*TAU;
+        sampleX=(phi-patch.minAngle)*patch.innerRadius;sampleY=axis-patch.minY;
+        sampled=terrainRegistry.samplePreparedTop(body,patch.siteIndex,sampleX,sampleY,point,null,faceNormal,surfaceInfo)
+          ||sampleCanonicalTop(fieldLeases[active[i]].field,sampleX,sampleY,point,null,faceNormal,surfaceInfo,latticeWork);
+      }else sampled=sampleTop(patch,angle,axis,point,normal,faceNormal,surfaceInfo);
+      if(!sampled)continue;
       const r=Math.hypot(point.x,point.z);
-      if(r<bestRadius){bestRadius=r;bestPoint.copy(point);bestNormal.copy(normal);bestFaceNormal.copy(faceNormal);bestRockCoverage=surfaceInfo.rockCoverage;found=true;}
+      if(r<bestRadius){bestRadius=r;bestPoint.copy(point);if(!canonicalTerrain)bestNormal.copy(normal);bestFaceNormal.copy(faceNormal);bestRockCoverage=surfaceInfo.rockCoverage;found=true;bestIndex=active[i];bestX=sampleX;bestY=sampleY;}
     }
     if(!found)return false;
     const height=inner-bestRadius,upright=-(bestFaceNormal.x*bestPoint.x+bestFaceNormal.z*bestPoint.z)/bestRadius;
     if(height<=20||height>=ecology.forestCeiling||upright<.84||bestRockCoverage>.35)return false;
+    if(canonicalTerrain){
+      const field=fieldLeases[bestIndex].field,patch=groups[bestIndex];
+      if(field.sampleRiver?.(bestX,bestY,river)&&river.distance<RING_HABITAT_RIVER_BANK_DISTANCE)return false;
+      if(!terrainRegistry.samplePreparedTop(body,patch.siteIndex,bestX,bestY,bestPoint,bestNormal,bestFaceNormal,surfaceInfo))sampleCanonicalTop(field,bestX,bestY,bestPoint,bestNormal,bestFaceNormal,surfaceInfo,latticeWork);
+    }
     const age=cellHash(wrapped,row,treeSeed,97);
     const maturity=age<.42?Math.pow(age/.42,2)*.30:.30+.70*Math.pow((age-.42)/.58,.60);
     const size=20.+20.*maturity,offset=count*3,shapeOffset=count*4;
@@ -568,27 +651,40 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
   };
   group.userData.update=({body=null,camera,viewportHeight,pixelRatio=1})=>{
     if(disposed)return;
-    const groups=body?.kind==='ring'?body.shape.terrainGroups:null,ecology=body?.habitat?.ecology;
+    canonicalTerrain=Boolean(body?.kind==='ring'&&body.habitat?.terrainRecipes?.length);
+    const groups=body?.kind==='ring'?(canonicalTerrain?body.habitat.terrainRecipes:body.shape.terrainGroups):null,ecology=body?.habitat?.ecology;
     if(!groups?.length||!ecology||(body.visibility??1)<=0){clear();lastGroups=null;return;}
     const inner=body.shape.parts[0].innerRadius;
     frame.fromArray(body.frame);cameraLocal.fromArray(body.center).negate().applyMatrix3(frame);
     const radial=Math.hypot(cameraLocal.x,cameraLocal.z);
     if(Math.abs(inner-radial)>=3500){clear();lastGroups=null;return;}
+    if(canonicalTerrain&&!terrainRegistry){clear();lastGroups=null;throw new TypeError('Canonical Halo vegetation requires its terrain registry');}
+    if(canonicalTerrain&&!latticeWork)latticeWork=createRingHabitatLatticeWorkspace();
     const columns=Math.max(1,Math.round(TAU*inner/PITCH)),spacing=TAU*inner/columns;
     const cameraColumn=(Math.atan2(cameraLocal.z,cameraLocal.x)/TAU+.5)*columns;
     const tileX=Math.floor(cameraColumn/TILE_CELLS),tileY=Math.floor(cameraLocal.y/PITCH/TILE_CELLS);
     const climate=body.habitat.climate;
-    const metadataChanged=groups!==lastGroups||body.id!==lastId||body.phase!==lastPhase||body.theme!==lastTheme||climate!==lastClimate||ecology.forestCeiling!==lastCeiling||ecology.treeDensity!==lastDensity||inner!==lastInner;
+    const terrainRevision=canonicalTerrain?terrainRegistry.revision:undefined;
+    const metadataChanged=groups!==lastGroups||body.id!==lastId||body.phase!==lastPhase||body.theme!==lastTheme||climate!==lastClimate||ecology.forestCeiling!==lastCeiling||ecology.treeDensity!==lastDensity||inner!==lastInner||terrainRevision!==lastTerrainRevision;
     const rebuild=metadataChanged||tileX!==lastTileX||tileY!==lastTileY;
+    try{
     if(rebuild){
       if(groups.length>active.length)throw new RangeError('Near vegetation supports the catalogue maximum of 32 terrain patches');
-      activeCount=0;
+      activeCount=0;fieldActive.fill(0);if(metadataChanged)releaseFields();
       for(let i=0;i<groups.length;i++){
-        const patch=groups[i];if(!patch.topGrid)continue;
-        if(Math.hypot(cameraLocal.x-patch.center[0],cameraLocal.y-patch.center[1],cameraLocal.z-patch.center[2])<=patch.radius+RANGE+3500+720+MAX_HEIGHT)active[activeCount++]=i;
+        const patch=groups[i];
+        if(canonicalTerrain){
+          const angle=Math.atan2(cameraLocal.z,cameraLocal.x),phi=angle+Math.round(((patch.minAngle+patch.maxAngle)*.5-angle)/TAU)*TAU;
+          const dx=Math.max(patch.minAngle-phi,0,phi-patch.maxAngle)*patch.innerRadius,dy=Math.max(patch.minY-cameraLocal.y,0,cameraLocal.y-patch.maxY);
+          if(Math.hypot(dx,dy)>RING_HABITAT_VEGETATION_PREPARE_RADIUS_L)continue;
+          active[activeCount++]=i;fieldActive[i]=1;
+        }else if(patch.topGrid&&Math.hypot(cameraLocal.x-patch.center[0],cameraLocal.y-patch.center[1],cameraLocal.z-patch.center[2])<=patch.radius+RANGE+3500+720+MAX_HEIGHT)active[activeCount++]=i;
+      }
+      for(let i=0;i<fieldLeases.length;i++){
+        if(!fieldActive[i]&&fieldLeases[i]){fieldLeases[i].release();fieldLeases[i]=null;retainedFields--;}
+        else if(fieldActive[i]&&!fieldLeases[i]){fieldLeases[i]=terrainRegistry.acquireField(body,groups[i].siteIndex);retainedFields++;}
       }
       stats.activePatches=activeCount;
-      lastGroups=groups;lastId=body.id;lastPhase=body.phase;lastTheme=body.theme;lastClimate=climate;lastCeiling=ecology.forestCeiling;lastDensity=ecology.treeDensity;lastInner=inner;lastTileX=tileX;lastTileY=tileY;
       if(metadataChanged){seed=hashSeed(`${body.id}:${body.phase}:habitat-tree-v1`);companionSeed=hashSeed(`${body.id}:${body.phase}:habitat-companions-v1`);}
       if(activeCount){
         if(!master)allocate();
@@ -603,7 +699,7 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
           if(footprintDistanceSquared>RANGE*RANGE)continue;
           const angle=cellX/columns*TAU-Math.PI,axis=cellY*PITCH;
           if(h>=ringHabitatStandProbability(Math.cos(angle)*inner,axis,Math.sin(angle)*inner,ecology.treeDensity,seed))continue;
-          if(!plant(groups,ecology,inner,angle,axis,wrapped,row,seed,count))continue;
+          if(!plant(body,groups,ecology,inner,angle,axis,wrapped,row,seed,count))continue;
           primaryColumns[count]=column;primaryRows[count]=row;count++;
         }
         primaryCount=count;masterCount=count;stats.primaryInstances=count;stats.rebuilds++;
@@ -632,7 +728,7 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
           const offset=8+10*cellHash(wrapped,row,treeSeed,37);
           const angle=(cellX+Math.cos(bearing)*offset/spacing)/columns*TAU-Math.PI;
           const axis=cellY*PITCH+Math.sin(bearing)*offset;
-          if(plant(groups,ecology,inner,angle,axis,wrapped,row,treeSeed,count))count++;
+          if(plant(body,groups,ecology,inner,angle,axis,wrapped,row,treeSeed,count))count++;
         }
       }
       masterCount=count;masterRevision++;stats.instances=count;stats.companionInstances=count-primaryCount;
@@ -640,6 +736,8 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
       for(let i=0;i<3;i++)shadowMeshes[i].geometry.instanceCount=count;
       master.root.needsUpdate=true;master.normal.needsUpdate=true;master.shape.needsUpdate=true;
     }
+    if(rebuild){lastGroups=groups;lastId=body.id;lastPhase=body.phase;lastTheme=body.theme;lastClimate=climate;lastCeiling=ecology.forestCeiling;lastDensity=ecology.treeDensity;lastInner=inner;lastTileX=tileX;lastTileY=tileY;lastTerrainRevision=terrainRevision;}
+    }catch(cause){clear();lastGroups=null;throw cause;}
     if(!master||!masterCount){group.visible=false;return;}
     const pixelAngle=2./(camera.projectionMatrix.elements[5]*viewportHeight*pixelRatio);
     packLods(pixelAngle);
@@ -655,7 +753,7 @@ export function createRingHabitatVegetation({shadowUniforms,foliageMaterial=null
     if(disposed)return;disposed=true;clear();
     for(let i=0;i<meshes.length;i++){meshes[i].geometry.dispose();meshes[i].material.dispose();shadowMeshes[i].geometry.dispose();}
     group.clear();meshes.length=0;shadowMeshes.length=0;group.userData.shadowMesh=null;
-    master=null;uniforms=null;visibilityBytes=null;highBytes=null;lowStartBytes=null;primaryColumns=null;primaryRows=null;queues.length=0;lastGroups=null;activeCount=0;stats.activePatches=0;
+    master=null;uniforms=null;visibilityBytes=null;highBytes=null;lowStartBytes=null;primaryColumns=null;primaryRows=null;queues.length=0;lastGroups=null;activeCount=0;stats.activePatches=0;terrainRegistry=null;latticeWork=null;
   };
   return group;
 }

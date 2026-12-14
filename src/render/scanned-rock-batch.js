@@ -2,6 +2,7 @@ import {ROCKY_CONTACT_SHADOW_GLSL} from './rocky-contact-shadows.js';
 import * as THREE from 'three';
 const ROWS=['iRow0','iRow1','iRow2'],ATTRS=['iRoot',...ROWS];
 export function configureScannedRockStandardMaterial(material,uniforms,fadeStart,fadeEnd,shadowUniforms=null){
+  const procedural=material.userData.proceduralMineral===true;
   material.onBeforeCompile=shader=>{
     Object.assign(shader.uniforms,uniforms);if(shadowUniforms)Object.assign(shader.uniforms,shadowUniforms);
     shader.vertexShader=`attribute vec3 iRoot,iRow0,iRow1,iRow2;
@@ -20,6 +21,25 @@ export function configureScannedRockStandardMaterial(material,uniforms,fadeStart
     shader.fragmentShader=shader.fragmentShader.replace('#include <clipping_planes_fragment>',`#include <clipping_planes_fragment>
       float rockFade=1.-smoothstep(${fadeStart.toFixed(1)},${fadeEnd.toFixed(1)},length(vRockRelative));
       if(rockFade<=fract(sin(dot(gl_FragCoord.xy,vec2(12.9898,78.233)))*43758.5453))discard;`);
+    if(procedural){
+      const varyings='varying vec3 vRockSurface; varying float vMineral;';
+      shader.vertexShader=varyings+'\n'+shader.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
+        vRockSurface=position;
+        vec3 tile=floor(uAnchor+iRoot);
+        vMineral=fract(sin(dot(tile,vec3(29.79,51.34,69.11)))*43758.5453);
+      `);
+      shader.fragmentShader=varyings+'\n'+shader.fragmentShader.replace('#include <color_fragment>',`#include <color_fragment>
+        vec3 q=vRockSurface;
+        float pixel=max(length(dFdx(q)),length(dFdy(q)));
+        float seam=sin(q.x*.91+q.y*1.74+q.z*.37+1.3*sin(q.z*.53))*cos(q.z*.74-q.y*.21);
+        float stratum=smoothstep(-.31,.72,seam)*(1.-smoothstep(.24,.79,pixel));
+        float grain=sin(q.x*8.41+q.z*5.66)*sin(q.y*7.69-q.x*3.01+sin(q.z*2.78));
+        grain*=1.-smoothstep(.033,.15,pixel);
+        vec3 shale=mix(vec3(.081,.076,.068),vec3(.18,.135,.087),vMineral);
+        vec3 feldspar=mix(vec3(.24,.22,.187),vec3(.165,.179,.184),vMineral);
+        diffuseColor.rgb*=mix(shale,feldspar,.24+.35*stratum)*(1.+.14*grain);
+      `);
+    }
     shader.fragmentShader=shader.fragmentShader.replace('#include <lights_fragment_begin>',`
       vec3 geometryPosition=-vViewPosition,geometryNormal=normal;
       vec3 geometryViewDir=isOrthographic?vec3(0.,0.,1.):normalize(vViewPosition);
@@ -34,7 +54,7 @@ export function configureScannedRockStandardMaterial(material,uniforms,fadeStart
       vec3 iblIrradiance=vec3(0.),irradiance=vec3(.035*PI),radiance=vec3(0.),clearcoatRadiance=vec3(0.);
     `);
   };
-  material.customProgramCacheKey=()=> `scanned-rock-pbr-v1:${fadeStart}:${fadeEnd}${shadowUniforms?':contact':''}`;
+  material.customProgramCacheKey=()=> `scanned-rock-pbr-v1:${fadeStart}:${fadeEnd}${shadowUniforms?':contact':''}${procedural?':procedural-mineral':''}`;
 }
 /** Borrowed geometry/material payloads; one bounded view owns instance wrappers. */
 export function createScannedRockBatch({assets,capacity,fadeStart,fadeEnd,name,lazy=false,shadowUniforms=null}){

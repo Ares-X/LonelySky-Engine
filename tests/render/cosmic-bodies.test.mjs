@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import vm from 'node:vm';
+import {createRingHabitatRegions} from '../../src/ring-habitat-regions.js';
 import {createRingHabitat,RING_HABITAT_ECOLOGY} from '../../src/ring-habitat.js';
 import {buildTerrainMesh} from '../../src/mesh-terrain.js';
 import test from 'node:test';
@@ -10,6 +13,78 @@ import {createRingSurfaceLattice} from '../../src/ring-surface-lattice.js';
 import {NebulaRenderPass} from '../../src/render/nebula-render-pass.js';
 
 const frame = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+test('procedural gas slots reuse identity and replay the same weather independently of the orbit clock',()=>{
+  const {body,camera,group}=fixture('gas-giant');
+  const other={...body,id:'physical-fixture-east',center:[2000000,30000,-4400000]};
+  const view={bodies:[body,other],camera,viewportHeight:720,celestialTime:1e12-1};
+  const state=u=>({jet:u.uGasJetRotations.value.toArray(),storm:u.uGasStormMotion.value[0].toArray(),
+    cell:u.uGasNoiseCells.value[2].toArray(),fraction:u.uGasNoiseFractions.value[2].toArray()});
+  try{
+    group.userData.update(view);
+    const [surface,otherSurface]=group.children.filter(object=>object.name==='Cosmic solid surface');
+    const first=surface.material.uniforms,second=otherSurface.material.uniforms;
+    assert.equal(first.uClouds.value,null);
+    assert.equal(surface.material.defines.GAS_OBSERVED_CLOUDS,undefined);
+    const air=surface.children.find(object=>object.name==='Cosmic optical atmosphere');
+    assert.equal(air.material.uniforms,first);
+    assert.equal(air.material.defines.GAS_OBSERVED_CLOUDS,undefined);
+    const band=first.uGasMacroBands.value,jet=first.uGasJetRotations.value;
+    assert.notDeepEqual(first.uGasMacroOrigin.value.toArray(),second.uGasMacroOrigin.value.toArray());
+    const initial=state(first),periodic=initial.jet;
+    group.userData.update({...view,celestialTime:view.celestialTime+.25});
+    const advanced=state(first),rotated=advanced.jet;
+    assert.equal(first.uGasMacroBands.value,band);
+    assert.equal(first.uGasJetRotations.value,jet);
+    assert.ok(periodic[0]*rotated[1]-periodic[1]*rotated[0]<0,'east jet traces back eastward transport');
+    assert.ok(periodic[2]*rotated[3]-periodic[3]*rotated[2]>0,'west jet traces back westward transport');
+    assert.notDeepEqual(advanced.storm,initial.storm);
+    assert.notDeepEqual(advanced.fraction,initial.fraction);
+    group.userData.update({...view,celestialTime:view.celestialTime+.5,gasWeatherTime:view.celestialTime});
+    assert.deepEqual(state(first),initial);
+    group.userData.update({...view,bodies:[other,body]});
+    assert.deepEqual(state(second),initial,'revisiting in a different slot preserves the weather');
+  }finally{group.userData.dispose();}
+});
+
+test('a recycled moon slot selects the surface of its current satellite', () => {
+  const {body, group} = fixture('moon');
+  const uniforms = group.children[0].material.uniforms;
+  try {
+    body.family = 'rock';
+    setCosmicBody(uniforms, body);
+    const rocky = uniforms.uBodyKind.value;
+    body.family = 'ice';
+    setCosmicBody(uniforms, body);
+    assert.notEqual(uniforms.uBodyKind.value, rocky);
+    body.family = 'rock';
+    setCosmicBody(uniforms, body);
+    assert.equal(uniforms.uBodyKind.value, rocky);
+  } finally {
+    group.userData.dispose();
+  }
+});
+
+test('cloud material coordinates retain subpixel body-fixed positions through large-origin motion and cell crossings',()=>{
+  const f=fixture('gas-giant'),u=f.group.children[0].material.uniforms,scales=[16000,4000,1000];
+  const initial=[-3500000.123456,8900000.789012,-1780000.345678],relative=[4100.125,-3500.75,2310.0625];
+  const cells=u.uGasNoiseCells.value,fractions=u.uGasNoiseFractions.value;
+  const address=(layer,axis,offset)=>{
+    const q=Math.fround(Math.fround(fractions[layer].getComponent(axis))+Math.fround(Math.fround(offset)/scales[layer]));
+    return [((cells[layer].getComponent(axis)+Math.floor(q))%256+256)%256,q-Math.floor(q)];
+  };
+  try{
+    f.body.center=initial.slice();setCosmicBody(u,f.body);const original=scales.map((_,i)=>relative.map((value,axis)=>address(i,axis,value)));
+    for(const move of [.015625,15.25,999.875,1000.125,2048.5]){
+      f.body.center=initial.map((value,axis)=>value+move*(axis+1));setCosmicBody(u,f.body);
+      assert.equal(u.uGasNoiseCells.value,cells);assert.equal(u.uGasNoiseFractions.value,fractions);
+      for(let i=0;i<scales.length;i++)for(let axis=0;axis<3;axis++){
+        const actual=address(i,axis,relative[axis]+move*(axis+1)),expected=original[i][axis];
+        assert.equal(actual[0],expected[0]);assert.ok(Math.abs(actual[1]-expected[1])*scales[i]<.01);
+      }
+    }
+  }finally{f.group.userData.dispose();}
+});
 
 test('local photosphere metadata is copied and slots borrow one image through retirement', () => {
   const image = new THREE.Texture({width: 64, height: 64});
@@ -209,7 +284,7 @@ test('the physical ray remains correct after camera rotation, floating-origin mo
   } finally { group.userData.dispose(); }
 });
 
-test('opaque bodies and translucent rings have separate depth ownership and switch without stale geometry', () => {
+test('one body slot switches between opaque solids, translucent rings and emissive prominences', () => {
   const { group, body, camera, update } = fixture('gas-giant');
   try {
     body.ringed = true;update();
@@ -220,12 +295,19 @@ test('opaque bodies and translucent rings have separate depth ownership and swit
     assert.equal(overlay.material.depthTest, true);
     assert.equal(overlay.material.transparent, true);
     assert.equal(overlay.visible, true);
+    assert.equal(overlay.material.blending, THREE.NormalBlending);
     body.kind = 'stellar-giant';body.ringed = false;body.prominences = [{ axis: [0, 1, 0], radii: [.06, .1] }];update();
     assert.equal(overlay.visible, true);
+    assert.equal(overlay.material.blending, THREE.AdditiveBlending);
+    assert.equal(typeof overlay.userData.setSceneDepth, 'function');
     assert.deepEqual(solid.material.uniforms.uPlasmaAxes.value[0].toArray(), [0, 1, 0]);
     body.prominences = [];update();
     assert.equal(overlay.visible, false);
+    assert.equal(overlay.userData.setSceneDepth, undefined);
     assert.deepEqual(solid.material.uniforms.uPlasmaAxes.value[0].toArray(), [0, 0, 0]);
+    body.kind = 'gas-giant';body.ringed = true;update();
+    assert.equal(overlay.visible, true);
+    assert.equal(overlay.material.blending, THREE.NormalBlending);
     group.userData.update({ body: null, camera, viewportHeight: 720 });
     assert.equal(group.visible, false);
   } finally { group.userData.dispose(); }
@@ -642,7 +724,14 @@ test('habitat primitives share their frame and finite metadata with the surface 
     update();const solid=group.children[0],air=solid.children[0],u=solid.material.uniforms,texture=u.uHabitatTerrain.value;
     texture.addEventListener('dispose',()=>disposals++);
     assert.equal(u.uHabitatGroupCount.value,1);assert.equal(u.uHabitatClimate.value,1);assert.deepEqual(u.uHabitatEcology.value.toArray(),[750,1100,.42]);
-    assert.ok(Number.isFinite(u.uHabitatCloudNormalizer.value)&&u.uHabitatCloudNormalizer.value>0,'the leased cloud denominator reaches the actual surface and optical uniforms');
+    assert.equal(air.material.uniforms.uHabitatWind,u.uHabitatWind);
+    assert.deepEqual(u.uHabitatWind.value.toArray(),[0,0,0]);
+    group.userData.update({body,camera,viewportHeight:720,celestialTime:15});
+    assert.ok(u.uHabitatWind.value.length()>50,'flight time advances the shared cloud field');
+    group.userData.update({body,camera,viewportHeight:720,celestialTime:1815});
+    const wind=u.uHabitatWind.value.clone();
+    group.userData.update({body,camera,viewportHeight:720,celestialTime:15});
+    assert.ok(wind.equals(u.uHabitatWind.value),'wind repeats continuously within a bounded visual period');
     assert.equal(air.visible,true);assert.ok(air.renderOrder>0,'local air composites after transparent background stars');assert.equal(air.material.uniforms.uHabitatTerrain,u.uHabitatTerrain);
     const depth=new THREE.DepthTexture(1600,1000);let depthDisposals=0;
     depth.addEventListener('dispose',()=>depthDisposals++);
@@ -798,36 +887,33 @@ test('GPU cache invalidation releases derived targets and rebuilds an unchanged 
   try{
     f.update([f.near]);
     const solid=f.group.children[0],air=solid.children[0],direct=air.material,u=solid.material.uniforms;
-    const cpuResources=[solid.geometry,u.uHabitatTerrain.value,u.uRingLattices.value,u.uHabitatCloudNoise.value];
+    const cpuResources=[solid.geometry,u.uHabitatTerrain.value,u.uRingLattices.value];
     for(const resource of cpuResources)resource.addEventListener('dispose',()=>cpuDisposals++);
-    const fallback=u.uHabitatWeatherMap.value;
     f.group.userData.prepare(f.renderer);
-    assert.equal(u.uHabitatWeatherReady.value,1);assert.equal(f.group.userData.shadowMapCount,2);
+    assert.equal(f.group.userData.shadowMapCount,2);
     air.userData.setVolumePreparation(true);air.userData.setSceneDepth(depth,64,32,f.camera);
     air.userData.prepareVolume(f.renderer,64,32,f.camera);air.userData.prepareVolume(f.renderer,64,32,f.camera);
     assert.equal(f.group.userData.habitatTemporal.targets,3);assert.notEqual(air.material,direct);
-    const oldTargets=new Set(f.renderer.draws.map(draw=>draw.target).filter(Boolean)),oldWeather=u.uHabitatWeatherMap.value;
+    const oldTargets=new Set(f.renderer.draws.map(draw=>draw.target).filter(Boolean));
     const disposals=new Map();
     for(const target of oldTargets){disposals.set(target,0);target.addEventListener('dispose',()=>disposals.set(target,disposals.get(target)+1));}
     f.group.userData.invalidateGpuCaches();f.group.userData.invalidateGpuCaches();
     assert.equal(air.material,direct);assert.equal(f.group.userData.habitatTemporal.targets,0);
-    assert.equal(f.group.userData.habitatTemporal.historyFrames,0);assert.equal(f.group.userData.weatherCacheBytes,0);
-    assert.equal(u.uHabitatWeatherReady.value,0);assert.equal(u.uHabitatWeatherMap.value,fallback);
+    assert.equal(f.group.userData.habitatTemporal.historyFrames,0);
     assert.equal(f.group.userData.shadowMapCount,0);assert.equal(u.uVegetationShadow.value,null);assert.equal(u.uVegetationShadowNear.value,null);
     assert.equal(cpuDisposals,0);assert.equal(borrowedDisposals,0);
     for(const count of disposals.values())assert.equal(count,1,'each invalidated target is released exactly once');
     const start=f.renderer.draws.length;
     f.group.userData.prepare(f.renderer);
-    assert.equal(u.uHabitatWeatherReady.value,1);assert.notEqual(u.uHabitatWeatherMap.value,oldWeather);
     assert.equal(f.group.userData.shadowMapCount,2);
     air.userData.setVolumePreparation(true);air.userData.prepareVolume(f.renderer,64,32,f.camera);
     assert.equal(f.group.userData.habitatTemporal.historyFrames,1);
     const rebuilt=new Set(f.renderer.draws.slice(start).map(draw=>draw.target).filter(Boolean));
-    assert.ok(rebuilt.size>=5,'unchanged descriptor/camera rebakes weather, both shadows and optical history');
+    assert.ok(rebuilt.size>=4,'unchanged descriptor/camera rebuilds both shadows and optical history');
     for(const target of rebuilt){assert.ok(!oldTargets.has(target));disposals.set(target,0);target.addEventListener('dispose',()=>disposals.set(target,disposals.get(target)+1));}
     f.group.userData.dispose();f.group.userData.dispose();
     for(const count of disposals.values())assert.equal(count,1);
-    assert.equal(f.group.userData.habitatTemporal.targets,0);assert.equal(f.group.userData.weatherCacheBytes,0);
+    assert.equal(f.group.userData.habitatTemporal.targets,0);
     assert.equal(borrowedDisposals,0);
   }finally{f.group.userData.dispose();image.dispose();depth.dispose();}
 });
@@ -958,3 +1044,12 @@ for (const failedPhase of ['raw optical draw', 'history resolve', 'translucent d
     } finally { pass.dispose();f.group.userData.dispose();target.dispose();prior.dispose();depth.dispose();geometry.dispose();for (const material of materials) material.dispose(); }
   });
 }
+
+test('actual cosmic view release retires Halo ecology field borrowers as well as near geometry',async()=>{
+ const source=fs.readFileSync(new URL('../../src/render/cosmic-bodies.js',import.meta.url),'utf8'),r=createRingHabitatRegions({parentsInBounds:()=>[],createField:()=>({statistics:{accountedBytes:256}})}),body={id:'ecology-lease',kind:'ring',habitat:{terrainRecipes:[{siteIndex:0}]}},a=await r.prepareField(body,0),b=await r.prepareField(body,0);let cleared=0;
+ const entry={active:true,opaque:{visible:true},overlay:{visible:true,userData:{}},atmosphere:{visible:true,material:null},atmosphereMaterial:{},shadows:null,
+ vegetationFrame:{body:{kind:'ring'}},vegetation:{userData:{update(frame){assert.equal(frame.body,null);a.release();}}},groundcover:{userData:{clear(){b.release();}}},uniforms:{uVegetationShadowEnabled:{value:1},uRockyShadowEnabled:{value:1},uHabitatTerrain:{value:{userData:{isHabitatFull:false}}},uHabitatGroupCount:{value:1}}};
+ const ctx={entries:[entry],temporalEntry:null,group:{userData:{}},halo:{userData:{clear(){cleared++;assert.equal(r.stats.pinnedFields,0);}}}};vm.createContext(ctx);
+ const retire=source.slice(source.indexOf('  const retireEntry=entry=>{'),source.indexOf('  const updateEntry =')),forward=source.match(/  group\.userData\.releaseTerrainView=.*\n/)[0];
+ try{assert.equal(r.stats.pinnedFields,1);vm.runInContext(retire+'\n'+forward,ctx);ctx.group.userData.releaseTerrainView();assert.equal(entry.active,false);assert.equal(entry.opaque.visible,false);assert.equal(cleared,1);assert.equal(r.stats.pinnedFields,0);}finally{a.release();b.release();r.dispose();assert.equal(r.stats.accountedBytes,0);}
+});

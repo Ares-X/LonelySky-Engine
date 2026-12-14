@@ -116,6 +116,7 @@ export function createRingHabitatShadows({mapSize=2048,uniforms=createRingHabita
     farTarget=createTarget('Complete habitat vegetation depth');nearTarget=createTarget('Near habitat vegetation depth');
     material=new THREE.ShaderMaterial({
       glslVersion:THREE.GLSL3,vertexShader:VERTEX,fragmentShader:FRAGMENT,
+      defines:foliageUniforms?.uHasHabitatFoliage.value?{HABITAT_FOLIAGE_MAP:1}:{},
       // Foliage records are constructor-owned by vegetation, including borrowed
       // textures and the game's atlas rectangle. Never clone or dispose them.
       uniforms:{...foliageUniforms,uShadowClip:{value:farClip},uVegetationShadowOrigin:uniforms.uVegetationShadowOrigin,uVegetationShadowReversed:uniforms.uVegetationShadowReversed,uShadowDitherOffset:{value:new THREE.Vector2()}},

@@ -82,11 +82,30 @@ export function setPlanetRingShadow(material, { normal, texture = null, seed = 0
   uniforms.ringShadowNormal.value.fromArray(normal).normalize();
   uniforms.ringShadowMap.value = texture;
   uniforms.ringShadowUseMap.value = Boolean(texture);
-  uniforms.ringShadowSeed.value = seed % 100;
+  uniforms.ringShadowSeed.value = material.defines?.PROCEDURAL_RING_DENSITY ? seed % 16777213 : seed % 100;
   uniforms.ringShadowEnabled.value = Boolean(enabled);
 }
 
 export const ringDensityGLSL = /* glsl */`
+#ifdef PROCEDURAL_RING_DENSITY
+float ringPattern(float id,float channel){
+  return fract(sin(mod(id,4093.)*.1197+floor(id/4093.)*.745+channel*23.71)*43758.5453);
+}
+float proceduralRingDensity(float r,float id,float footprint){
+  float v=(r-1.18)/1.08;
+  float a=ringPattern(id,1.),b=ringPattern(id,2.),c=ringPattern(id,3.),d=ringPattern(id,4.);
+  float inside=smoothstep(.028+.09*a,.047+.09*a,v)*(1.-smoothstep(.81+.12*b,.99,v));
+  float family=ringPattern(id,5.);
+  float broad=.52+.19*sin(v*(13.+10.*b)+a*6.2831853);
+  if(family<.32)broad=.18+.66*smoothstep(.22,.76,.5+.5*sin(v*(21.+8.*d)+3.*b));
+  if(family>.67)broad=.15+.64*exp(-pow((v-(.29+.13*a))/(.18+.12*c),2.));
+  float gapA=1.-smoothstep(.013+.013*b,.026+.019*b,abs(v-(.28+.22*c)));
+  float gapB=1.-smoothstep(.022,.048,abs(v-(.62+.18*d)));
+  float fade=1.-smoothstep(.011,.044,footprint);
+  float tracks=(.061*sin(v*(152.+95.*d)+a*11.)+.042*sin(v*(317.+148.*b)+c*14.))*fade;
+  return clamp((broad+tracks)*inside*(1.-.82*max(gapA,gapB*.87))*.80,0.,.85);
+}
+#else
 float ringDensity(float r,float ringSeed,sampler2D ringTexture,bool textured){
   float v=(r-1.18)/1.08;
   float band=.6+.12*sin(r*163.+ringSeed)+.08*sin(r*391.)+.05*sin(r*1087.);
@@ -95,6 +114,7 @@ float ringDensity(float r,float ringSeed,sampler2D ringTexture,bool textured){
   float cassini=1.-smoothstep(.008,.018,abs(v-.65));
   return clamp(alpha*(1.-cassini*.88)*.7,0.,1.);
 }
+#endif
 `;
 
 export const stellarLightingGLSL = /* glsl */`
@@ -145,7 +165,10 @@ float stellarDiffuse(float cosine,float angularRadius){
 `;
 
 export const planetRingShadowGLSL = /* glsl */`
-uniform bool ringShadowEnabled,ringShadowUseMap;uniform vec3 ringShadowNormal;uniform sampler2D ringShadowMap;uniform float ringShadowSeed;
+uniform bool ringShadowEnabled;uniform vec3 ringShadowNormal;uniform float ringShadowSeed;
+#ifndef PROCEDURAL_RING_DENSITY
+uniform bool ringShadowUseMap;uniform sampler2D ringShadowMap;
+#endif
 ${ringDensityGLSL}
 float ringRayTransmission(vec3 point,vec3 direction,float sourceDistance,float radius){
   float denominator=dot(direction,ringShadowNormal);
@@ -155,7 +178,11 @@ float ringRayTransmission(vec3 point,vec3 direction,float sourceDistance,float r
   vec3 hit=point+direction*travel;
   float ratio=length(hit)/max(radius,1e-8);
   if(ratio<1.18||ratio>2.26)return 1.;
-  return 1.-ringDensity(ratio,ringShadowSeed,ringShadowMap,ringShadowUseMap);
+  #ifdef PROCEDURAL_RING_DENSITY
+    return 1.-proceduralRingDensity(ratio,ringShadowSeed,0.);
+  #else
+    return 1.-ringDensity(ratio,ringShadowSeed,ringShadowMap,ringShadowUseMap);
+  #endif
 }
 float planetRingTransmission(vec3 point,int index,float radius){
   if(!ringShadowEnabled)return 1.;

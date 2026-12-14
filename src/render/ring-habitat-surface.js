@@ -14,6 +14,11 @@ export const RING_HABITAT_MEADOW_PALETTES=Object.freeze([
   {low:[.065,.145,.032],high:[.15,.235,.05]},
 ].map(palette=>Object.freeze({low:Object.freeze(palette.low),high:Object.freeze(palette.high)})));
 export const RING_HABITAT_SURFACE_GLSL = /* glsl */`
+#ifdef HALO_RIVER
+uniform float uHaloRiverTime;
+float ringRiverCoverage=0.;
+vec4 ringRiverSample=vec4(0.);
+#endif
 vec3 habitatGroundGradient(vec3 gradient,vec3 tangent,float radius){
   return tangent*dot(gradient,tangent)/radius+vec3(0.,gradient.y,0.);
 }
@@ -43,6 +48,47 @@ void habitatScan(sampler2D colors,sampler2D normals,vec3 offset,vec3 n,vec3 worl
   vec3 nx=textureGrad(normals,ux,xx,xy).rgb*2.-1.,ny=textureGrad(normals,uy,yx,yy).rgb*2.-1.,nz=textureGrad(normals,uz,zx,zy).rgb*2.-1.;
   normal=habitatTriplanarNormal(n,w,side,nx,ny,nz);
 }
+vec3 habitatSeaGradient(vec3 p, vec3 tangent, float footprint) {
+  // Moving, filtered world-space wave slopes. The wind phase shares the
+  // continuous periodic clock used by the cloud column.
+  vec3 q=p+uHabitatWind*vec3(.42,.56,.36);
+  vec4 swell=ringWorldField(q+vec3(31.,7.,41.),128.,footprint,false);
+  vec4 ripple=ringWorldField(q+vec3(51.,237.,17.),28.,footprint,false);
+  vec3 slope=swell.yzw*6.8+ripple.yzw*1.45;
+  return tangent*dot(slope,tangent)+vec3(0.,slope.y,0.);
+}
+vec3 habitatWaterColor(vec3 point,vec3 geometricNormal,vec3 waterNormal,vec3 ray,
+    float footprint,vec3 water,float waterLight,vec3 halfVector,float halfSquared,
+    float roughness,float waterVariance) {
+  float nv=max(dot(waterNormal,-ray),.0001),fresnel=.02+.98*pow(1.-nv,5.);
+  vec3 reflected=reflect(ray,normalize(mix(waterNormal,geometricNormal,.28)));
+  // The same finite atmospheric field supplies the water's directional sky
+  // reflection. This is a low-order optical reflection, not a scene mirror.
+  vec3 reflectedSky=habitatReflectedSky(point,geometricNormal,reflected,footprint);
+  vec3 waterColor=water*(vec3(.13,.17,.21)+vec3(1.04,.99,.86)*waterLight)*(1.-fresnel)
+    +reflectedSky*fresnel;
+  if(halfSquared>1.e-12){
+    vec3 halfDirection=halfVector*inversesqrt(halfSquared);
+    float nh=max(dot(waterNormal,halfDirection),0.),vh=max(dot(-ray,halfDirection),0.);
+    float alpha=roughness*roughness,a2=min(1.,alpha*alpha+waterVariance);
+    float denominator=nh*nh*(a2-1.)+1.;
+    float distribution=a2/(3.14159265359*denominator*denominator);
+    float nl=max(dot(waterNormal,uLight),0.);
+    float smithV=2.*nv/(nv+sqrt(a2+(1.-a2)*nv*nv));
+    float smithL=2.*nl/max(nl+sqrt(a2+(1.-a2)*nl*nl),.0001);
+    float lightFresnel=.02+.98*pow(1.-vh,5.);
+    float reflection=distribution*smithV*smithL*lightFresnel/max(4.*nv*nl,.0001);
+    waterColor+=vec3(1.35,1.29,1.13)*reflection*waterLight;
+  }
+  return waterColor;
+}
+float habitatSurfaceLight(vec3 point, vec3 geometricNormal, vec3 materialNormal, vec3 ray,
+    float distance, float groundRadius, float footprint) {
+  float light=ringDirectLight(point,geometricNormal,materialNormal);
+  light*=1.-habitatCloudShadow(point,groundRadius,footprint);
+  light*=uVegetationShadowTriangleAware>.5?habitatVegetationVisibilityCameraRelative(ray*(distance*uBodyRadius),geometricNormal):habitatVegetationVisibility(point*uBodyRadius,geometricNormal);
+  return light;
+}
 vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,float groundRadius,vec3 shadingNormal,float rockCoverage){
   float radius=length(point.xz);
   vec3 radial=vec3(point.x,0.,point.z)/radius,tangent=vec3(-radial.z,0.,radial.x),up=-radial;
@@ -53,13 +99,31 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   // +/-pi. Land coverage comes from the retained physical terrain below.
   vec3 geography=vec3(radial.x,point.y,radial.z)*uBodyRadius+seed;
   vec3 surface=point*uBodyRadius+seed;
-  vec4 region=ringWorldField(geography+vec3(17000.,31000.,11000.),23000.,footprint,false);
-  vec4 coastDetail=ringWorldField(geography+vec3(4700.,1300.,3100.),7100.,footprint,false);
   // Marine land and its tidal margin follow actual shared mesh height. The
   // old-gold desert remains dry; no separate flat continental mask is painted.
   float heightAA=max(1.,fwidth(actualHeight));
   float hillLand=smoothstep(2.-heightAA,12.+heightAA,actualHeight);
   float land=uHabitatClimate==2?1.:hillLand;
+  #ifdef HALO_RIVER
+  float riverBlend=land*ringRiverCoverage;
+  #endif
+  vec3 waterGradient=habitatSeaGradient(surface,tangent,footprint);
+  // Open ocean touches neither vegetation nor exposed stone. Keep the same
+  // water optics without evaluating an entire hidden land material.
+  if(land<=0.){
+    vec3 waterNormal=normalize(geometricNormal-waterGradient);
+    vec3 dx=dFdx(waterNormal),dy=dFdy(waterNormal);
+    float variance=.5*(dot(dx,dx)+dot(dy,dy));
+    vec3 halfVector=uLight-ray;
+    vec3 deepWater=vec3(.003,.018,.033);
+    if(uHabitatClimate==1)deepWater=vec3(.004,.016,.031);
+    if(uHabitatClimate==3)deepWater=vec3(.002,.021,.036);
+    float light=habitatSurfaceLight(point,geometricNormal,waterNormal,ray,distance,groundRadius,footprint);
+    return habitatWaterColor(point,geometricNormal,waterNormal,ray,footprint,deepWater,light,halfVector,
+      dot(halfVector,halfVector),.19,variance);
+  }
+  vec4 region=ringWorldField(geography+vec3(17000.,31000.,11000.),23000.,footprint,false);
+  vec4 coastDetail=ringWorldField(geography+vec3(4700.,1300.,3100.),7100.,footprint,false);
   // Ecology averages the neighbouring mesh slopes, while the exact face
   // normal remains authoritative for ray hits, shadow offsets and collisions.
   float upright=clamp(dot(shadingNormal,up),0.,1.);
@@ -209,33 +273,28 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   materialGradient+=rockBroad.yzw*.3*snow;
   materialGradient-=shadingNormal*dot(materialGradient,shadingNormal);
   vec3 landNormal=normalize(shadingNormal-materialGradient);
-  // Optional borrowed game scans only replace resolved material detail. The
-  // public engine retains its complete procedural surface when none is bound.
-  vec3 scanOffset=ray*(distance*uBodyRadius);
-  vec3 scanDx=dFdx(scanOffset),scanDy=dFdy(scanOffset);
-  if(uHasHabitatMaterials&&land>0.){
-    float rockDetail=(1.-smoothstep(.08,.4,footprint/uHabitatMaterialTileSize.x))*exposedRock*(1.-snow);
-    float groundDetail=(1.-smoothstep(.08,.4,footprint/uHabitatMaterialTileSize.y))
-      *(1.-exposedRock)*max(forest,exposedSoil*.4)*(1.-snow)*(1.-beach);
-    vec3 scanColor,scanNormal;
-    if(rockDetail>0.){
-      habitatScan(uHabitatRockColor,uHabitatRockNormal,scanOffset,landNormal,scanDx,scanDy,uHabitatMaterialTileSize.x,uHabitatRockPhase,footprint,scanColor,scanNormal);
-      // Zero-mean scan variation retains the biome's far-field reflectance;
-      // approaching a surface must not turn a green slope into orange sand.
-      groundColor*=mix(vec3(1.),scanColor/uHabitatRockColorMean,rockDetail*.65);
-      landNormal=normalize(mix(landNormal,scanNormal,rockDetail));
-    }
-    if(groundDetail>0.){
-      habitatScan(uHabitatGroundColor,uHabitatGroundNormal,scanOffset,landNormal,scanDx,scanDy,uHabitatMaterialTileSize.y,uHabitatGroundPhase,footprint,scanColor,scanNormal);
-      groundColor*=mix(vec3(1.),scanColor/uHabitatGroundColorMean,groundDetail*.65);
-      landNormal=normalize(mix(landNormal,scanNormal,groundDetail));
-    }
+
+  #ifdef HALO_RIVER
+  float riverRipples=0.;
+  if(riverBlend>0.){
+    vec3 downstream=tangent*ringRiverSample.z+vec3(0.,ringRiverSample.w,0.);
+    downstream/=max(length(downstream),1.e-4);
+    // The chart sets travel direction. Use the visible triangle's own grade
+    // to suppress moving crests over flat and adverse relief.
+    float moving=smoothstep(.0,.075,dot(geometricNormal,downstream));
+    float along=ringRiverSample.y;
+    vec2 grain=vec2(fractures.x,rockFine.x)-.5;
+    vec2 phase=vec2(along/64.,along/24.)+vec2(.28,-.49)*ringRiverSample.x+.46*grain;
+    vec2 rate=vec2(3./32.,1./4.);
+    vec2 aa=1.-smoothstep(vec2(.17),vec2(.53),footprint/vec2(64.,24.));
+    vec2 still=sin(6.28318530718*phase);
+    vec2 advected=sin(6.28318530718*(phase-rate*uHaloRiverTime));
+    float ripple=dot(mix(still,advected,moving),aa*vec2(.64,.36));
+    waterGradient=mix(waterGradient,waterGradient*.55+downstream*ripple*.023,riverBlend);
+    riverRipples=smoothstep(.60,.96,ripple)*moving*smoothstep(.39,.72,fractures.x);
   }
-  // Stationary, band-limited optical wave slopes vary in world space.
-  // The physical water plane below owns their base normal; neighbouring land
-  // lighting normals must not rotate this reflected ray into the solid core.
-  vec3 waterGradient=stone.yzw*.85+fractures.yzw*.25+rockFine.yzw*2.;
-  waterGradient=habitatGroundGradient(waterGradient,tangent,radius);
+  land-=riverBlend;
+  #endif
   // Land's interpolated normals blend neighbouring mountain slopes into flat
   // submerged triangles. Water owns the actual surface plane; its unchanged
   // optical wave slopes must not inherit that unrelated land tilt.
@@ -247,9 +306,8 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   float waterVariance=.5*(dot(waterDx,waterDx)+dot(waterDy,waterDy));
   // One geometric shadow query for the visible material, including a shoreline
   // pixel's coverage blend, rather than casting twice for hidden alternatives.
-  float groundLight=ringDirectLight(point,geometricNormal,normalize(mix(waterNormal,landNormal,land)));
-  groundLight*=1.-habitatCloudShadow(point,groundRadius,footprint);
-  groundLight*=habitatVegetationVisibility(point*uBodyRadius,geometricNormal);
+  float groundLight=habitatSurfaceLight(point,geometricNormal,normalize(mix(waterNormal,landNormal,land)),ray,
+    distance,groundRadius,footprint);
   float canopyOcclusion=1.-forest*.25*(1.-canopy.x);
   // Cool sky bounce is reflected incident light, never surface emission.
   float microOcclusion=mix(.76,1.,clamp(stone.x*.65+grit.x*.35,0.,1.));
@@ -268,27 +326,18 @@ vec3 habitatSurface(vec3 point,vec3 geometricNormal,vec3 ray,float distance,floa
   // A narrow height-based optical shore tint, without a bathymetry model.
   float shallow=hillLand;
   vec3 water=mix(deepWater,shoalWater,shallow);
+  #ifdef HALO_RIVER
+  vec3 riverWater=mix(vec3(.018,.053,.049),vec3(.035,.098,.078),smoothstep(.1,1.,ringRiverSample.x));
+  water=mix(water,riverWater,riverBlend/max(1.-land,1.e-5));
+  water+=vec3(.050,.082,.077)*riverRipples*riverBlend;
+  #endif
   float waterLight=groundLight;
-  float nv=max(dot(waterNormal,-ray),.0001),fresnel=.02+.98*pow(1.-nv,5.);
-  vec3 reflected=reflect(ray,waterNormal);
-  // The same finite atmospheric field supplies the water's directional sky
-  // reflection. This is a low-order optical reflection, not a scene mirror.
-  vec3 reflectedSky=habitatReflectedSky(point,geometricNormal,reflected,footprint);
-  vec3 waterColor=water*(vec3(.13,.17,.21)+vec3(1.04,.99,.86)*waterLight)*(1.-fresnel)
-    +reflectedSky*fresnel;
-  if(halfSquared>1.e-12){
-    vec3 halfDirection=halfVector*inversesqrt(halfSquared);
-    float nh=max(dot(waterNormal,halfDirection),0.),vh=max(dot(-ray,halfDirection),0.);
-    float roughness=.13+(stone.x-.5)*.035,alpha=roughness*roughness,a2=min(1.,alpha*alpha+waterVariance);
-    float denominator=nh*nh*(a2-1.)+1.;
-    float distribution=a2/(3.14159265359*denominator*denominator);
-    float nl=max(dot(waterNormal,uLight),0.);
-    float smithV=2.*nv/(nv+sqrt(a2+(1.-a2)*nv*nv));
-    float smithL=2.*nl/max(nl+sqrt(a2+(1.-a2)*nl*nl),.0001);
-    float lightFresnel=.02+.98*pow(1.-vh,5.);
-    float reflection=distribution*smithV*smithL*lightFresnel/max(4.*nv*nl,.0001);
-    waterColor+=vec3(1.35,1.29,1.13)*reflection*waterLight;
-  }
+  float roughness=.19+(stone.x-.5)*.035;
+  #ifdef HALO_RIVER
+  roughness=mix(roughness,.24,riverBlend);
+  #endif
+  vec3 waterColor=habitatWaterColor(point,geometricNormal,waterNormal,ray,footprint,water,waterLight,
+    halfVector,halfSquared,roughness,waterVariance);
   return mix(waterColor,landColor,land);
 }
 `;

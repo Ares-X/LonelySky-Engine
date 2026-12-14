@@ -1,4 +1,4 @@
-// Canonical value-noise field shared by body materials and cached weather.
+// Canonical value-noise field shared by body materials and weather.
 export const COSMIC_BODY_NOISE_GLSL = /* glsl */`
 float bodyHash(vec3 p){p=fract(p*.1031);p+=dot(p,p.yzx+33.33);return fract((p.x+p.y)*p.z);}
 float bodyNoise(vec3 p){

@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { CELL_SIZE, decodeCell } from '../coordinates.js';
 import { randomFromSeed } from '../random.js';
-import { createGalaxyHaze } from './galaxy-haze.js';
+import {samplePortraitNode} from './galaxy-portrait.js';
+import { createGalaxyHaze,isGeneratedOpenCluster,createOpenClusterProfile } from './galaxy-haze.js';
 import {sampleGalacticStars} from '../galactic-medium.js';
 import { COSMIC_VIEW_FADE_START, COSMIC_VIEW_FAR, COSMIC_GRID_CELLS, COSMIC_MAX_STRUCTURES, COSMIC_DEPTH_GLSL, describeCosmicStructures } from '../cosmic-structures.js';
 
@@ -14,6 +15,8 @@ export const COSMOS_FADE_START = 420000;
 export const COSMOS_VIEW_FAR = 520000;
 export const GALAXY_MAX_RADIUS = MACRO_SIZE * .3;
 export const PARTICLES_PER_GALAXY = 4096;
+export const OPEN_CLUSTER_HIGH_PARTICLES = 16384;
+const sampleCountFor=(descriptor,count,structures)=>structures&&isGeneratedOpenCluster(descriptor)&&count===PARTICLES_PER_GALAXY?OPEN_CLUSTER_HIGH_PARTICLES:count;
 export const COSMOS_QUALITY_COUNTS = Object.freeze({ low: 512, auto: 2048, high: PARTICLES_PER_GALAXY });
 export const MAX_COSMOS_PARTICLES = 27 * PARTICLES_PER_GALAXY;
 const AXES = ['x', 'y', 'z'];
@@ -56,7 +59,7 @@ export function describeMacro(coordinate, seed = 'lonelysky') {
 
 /** Local 3D positions; every quality level is an exact prefix of the same stream. */
 export function sampleGalaxy(descriptor, count = PARTICLES_PER_GALAXY, stellarPopulation = null) {
-  if (!Number.isInteger(count) || count < 0 || count > PARTICLES_PER_GALAXY) throw new RangeError('Invalid galaxy sample count');
+  if (!Number.isInteger(count) || count < 0 || count > (isGeneratedOpenCluster(descriptor)?OPEN_CLUSTER_HIGH_PARTICLES:PARTICLES_PER_GALAXY)) throw new RangeError('Invalid galaxy sample count');
   if(descriptor.medium){
     if(stellarPopulation) throw new TypeError('A galactic medium owns its stellar population');
     const sample=sampleGalacticStars(descriptor.medium,descriptor.seed,count),sizes=new Float32Array(count);
@@ -74,7 +77,7 @@ export function sampleGalaxy(descriptor, count = PARTICLES_PER_GALAXY, stellarPo
 
 /** A resumable legacy stream. Partial buffers stay private until complete. */
 export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALAXY, stellarPopulation = null) {
-  if (!Number.isInteger(count) || count < 0 || count > PARTICLES_PER_GALAXY) throw new RangeError('Invalid galaxy sample count');
+  if (!Number.isInteger(count) || count < 0 || count > (isGeneratedOpenCluster(descriptor)?OPEN_CLUSTER_HIGH_PARTICLES:PARTICLES_PER_GALAXY)) throw new RangeError('Invalid galaxy sample count');
   if (descriptor.medium) throw new TypeError('Galactic media own their separate stellar sampler');
   // Optional caller-owned immutable population, validated at sampler creation.
   // Full-stream colors preserve exact quality prefixes and chunked preparation.
@@ -84,10 +87,12 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
     for(let i=0;i<colors.length;i++) if(!Number.isFinite(colors[i]) || colors[i] < 0) throw new TypeError('Invalid stellar population color');
   }
   const populationColors = stellarPopulation?.colors;
+  const stellarTint = descriptor.stellarTint;
   const coreRadius = stellarPopulation?.coreRadius ?? 0;
   const exponent = stellarPopulation?.cumulativeExponent ?? 0;
   const coreCubic = (5 - exponent) / 2, coreQuintic = (3 - exponent) / 2;
-  const openClusterV3 = descriptor.revision === 3 && descriptor.kind === 'cluster' && descriptor.family === 'open' && descriptor.morphology === 'irregular';
+  const openClusterV3 = isGeneratedOpenCluster(descriptor);
+  const openProfile=createOpenClusterProfile(descriptor);
   const random = randomFromSeed(`${descriptor.seed}:particles-v1`);
   const positions = new Float32Array(count * 3), colors = new Float32Array(count * 3), sizes = new Float32Array(count);
   const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(...descriptor.orientation));
@@ -95,6 +100,9 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
   const youngColor = new THREE.Color(0xa2b4ca);
   const oldColor = new THREE.Color(descriptor.morphology === 'elliptical' ? 0xc8b99d : 0xc5c2b8);
   const gaussian = () => Math.sqrt(-2 * Math.log(Math.max(1e-9, random()))) * Math.cos(random() * Math.PI * 2);
+  const portrait = descriptor.portrait;
+  const source = portrait && randomFromSeed(descriptor.seed + ':portrait-stars-v1');
+  const sourceGaussian = portrait && (() => Math.sqrt(-2*Math.log(Math.max(1e-9,source())))*Math.cos(source()*Math.PI*2));
   let cursor = 0;
   const sample = { positions, colors, sizes };
   function step(limit) {
@@ -103,7 +111,11 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
     for (let i = cursor; i < end; i++) {
       const component = random(), angle = random() * Math.PI * 2;
       let x, y, z, young = false;
-      if (descriptor.morphology === 'spiral' && component > .18) {
+      if(openProfile){
+        if(component<openProfile.haloFraction)point.set(gaussian()*openProfile.haloAxes[0],gaussian()*openProfile.haloAxes[1],gaussian()*openProfile.haloAxes[2]);
+        else samplePortraitNode(openProfile,random,gaussian,point);
+        x=point.x;y=point.y;z=point.z;young=random()<.2;
+      } else if (descriptor.morphology === 'spiral' && component > .18) {
         const radius = .08 + Math.pow(random(), .7) * .9;
         const arm = Math.floor(random() * descriptor.arms);
         const theta = arm * Math.PI * 2 / descriptor.arms + Math.log(radius + .06) / descriptor.pitch + gaussian() * .12;
@@ -136,6 +148,8 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
       }
       // Hard support is required by the stream-coverage proof, including Gaussian tails.
       point.set(x, y, z);
+      const accent = portrait && source() < portrait.fraction;
+      const knot=accent ? samplePortraitNode(portrait,source,sourceGaussian,point) : null;
       if (openClusterV3) {
         const r = point.length();
         // Only the outer tail bends; value and first derivative join at .8.
@@ -162,10 +176,20 @@ export function createLegacyGalaxySampler(descriptor, count = PARTICLES_PER_GALA
           sizes[i] *= .22;
         } else if (descriptor.kind === 'cluster') sizes[i] *= .6;
       }
+      if (accent) {
+        // Siblings share a spectral bias. Only the top luminosity tail grows a
+        // larger PSF; multiplying every point would erase the dark lane again.
+        const gain=portrait.starGain*(knot ? 1.45+3.8*luminosityRoll**4 : 1.15+1.6*luminosityRoll**6);
+        colors[i*3]*=portrait.tint[0]*gain*(knot?1+knot.warmth:1);
+        colors[i*3+1]*=portrait.tint[1]*gain;
+        colors[i*3+2]*=portrait.tint[2]*gain*(knot?1-knot.warmth:1);
+      }
       if(populationColors){
         colors[i*3]=populationColors[i*3];
         colors[i*3+1]=populationColors[i*3+1];
         colors[i*3+2]=populationColors[i*3+2];
+      } else if (stellarTint) {
+        for(let k=0;k<3;k++)colors[i*3+k]*=stellarTint[k];
       }
     }
     cursor = end;
@@ -216,6 +240,9 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
   const capacity = catalogue?.capacity ?? COSMIC_MAX_STRUCTURES;
   if (!Number.isInteger(capacity) || capacity <= 0 || capacity % 4 !== 0) throw new RangeError('Cosmos catalogue capacity must be a positive multiple of four');
   const supportFade = structures && (catalogue?.supportFade ?? canonical);
+  const maximumCommonPointsPerDescriptor=structures?OPEN_CLUSTER_HIGH_PARTICLES:PARTICLES_PER_GALAXY;
+  const commonPointCapacity=structures||catalogue?.capacity!==undefined
+    ?capacity*maximumCommonPointsPerDescriptor:MAX_COSMOS_PARTICLES;
   if(coreRadiometry !== null && (typeof coreRadiometry !== 'function' || !supportFade)) throw new TypeError('Core radiometry requires a provider and descriptor support indices');
   const radiometryMatrix=coreRadiometry?new THREE.Matrix4():null,radiometryShape=coreRadiometry?new THREE.Matrix3():null,radiometryCamera=coreRadiometry?new THREE.Vector3():null;
   let radiometryIndex=-1,radiometryConfig=null;
@@ -232,7 +259,7 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
       uniform vec3 cameraLocal;uniform float pixelHeight;uniform float minimumPointSize;
       #ifdef COSMIC_SUPPORT_FADE
         attribute float descriptorIndex;
-        uniform vec4 structureWeights[${capacity / 4}];
+        uniform vec4 structureWeights[${capacity / 4}],portraitHosts[${capacity / 4}];
       #endif
       #ifdef CORE_RADIOMETRY
         uniform float coreIndex;uniform vec3 coreCenter;uniform mat3 coreInverseShape;
@@ -259,7 +286,14 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
         vec4 view=modelViewMatrix*vec4(proxy,1.);
         gl_Position=projectionMatrix*view;
         float angularSize=pointRadius*pixelHeight*projectionMatrix[1][1]/max(distanceToCamera,1.);
-        float apparentSize=clamp(angularSize*.45,.7,2.4);
+        float maximumSize=2.4;
+        #ifdef COSMIC_SUPPORT_FADE
+          // Only opted-in parent galaxies carry the cluster/bright-giant
+          // population. Other stellar catalogues retain their exact PSF.
+          float isPortrait=portraitHosts[structure/4][structure-structure/4*4];
+          maximumSize+=isPortrait*5.6*smoothstep(1.9,11.,max(tint.r,max(tint.g,tint.b)));
+        #endif
+        float apparentSize=clamp(angularSize*.45,.7,maximumSize);
         // Resolve the radial kernel across several physical pixels. Preserve
         // integrated light rather than letting small stars brighten as they grow.
         gl_PointSize=max(apparentSize,minimumPointSize);
@@ -289,7 +323,10 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     `,
     transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, depthTest: true,
   });
-  if (supportFade) material.uniforms.structureWeights = { value: supportVisibility };
+  if (supportFade) {
+    material.uniforms.structureWeights = { value: supportVisibility };
+    material.uniforms.portraitHosts = {value:new Float32Array(capacity)};
+  }
   if(coreRadiometry) Object.assign(material.uniforms,{coreIndex:{value:-1},coreCenter:{value:new THREE.Vector3()},coreInverseShape:{value:radiometryShape},coreRadius:{value:1},coreLOD:{value:0},coreMaxExtraGain:{value:1}});
   const points = new THREE.Points(geometry, material); points.frustumCulled = false; group.add(points);
   const haze = createGalaxyHaze({ seed, structures, supportVisibility, galacticMediumOptions }); group.add(haze);
@@ -303,7 +340,7 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
   let pending = null, failure = null;
   let currentIndex = -1, currentCell, key = '', macroKey = '';
   const hazeFrame = { centers: null, cameraPosition: null, camera: null, quality: 'auto', brightness: 1, home: false, viewportHeight: 1, pixelRatio: 1 };
-  const stats = { revision: structures ? 3 : COSMOS_VERSION, galaxies: 0, clusters: 0, nebulae: 0, structures: 0, particles: 0, maxParticles: (structures ? capacity * PARTICLES_PER_GALAXY : MAX_COSMOS_PARTICLES), batches: 0, visible: true, rebuilds: 0,
+  const stats = { revision: structures ? 3 : COSMOS_VERSION, galaxies: 0, clusters: 0, nebulae: 0, structures: 0, particles: 0, maxParticles: commonPointCapacity, batches: 0, visible: true, rebuilds: 0,
     sampleCacheLimit: cacheSamples ? SAMPLE_CACHE_BYTE_LIMIT : 0, sampleCacheBytes: 0, sampleCacheHits: 0, sampleGenerations: 0 };
   Object.defineProperty(group.userData, 'stats', { get: () => ({ ...stats, sampleCacheEntries: sampleCache.size }) });
   const abortError = message => new DOMException(message, 'AbortError');
@@ -353,9 +390,9 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     if (lastMacro === macro && lastCount === count) return null;
     const next = loadedMacros(sectorIndex, seed, catalogueOptions);
     if ((supportFade || catalogue?.capacity !== undefined) && next.length > capacity) throw new RangeError('Cosmos catalogue exceeds its declared structure capacity');
-    let commonCount = 0;
-    for (const descriptor of next) if (!descriptor.medium) commonCount++;
-    const cacheBatch = cacheSamples && commonCount * count * 7 * Float32Array.BYTES_PER_ELEMENT <= SAMPLE_CACHE_BYTE_LIMIT;
+    let commonPointCount = 0;
+    for (const descriptor of next) if (!descriptor.medium) commonPointCount+=sampleCountFor(descriptor,count,structures);
+    const cacheBatch = cacheSamples && commonPointCount * 7 * Float32Array.BYTES_PER_ELEMENT <= SAMPLE_CACHE_BYTE_LIMIT;
     let selectedIndex=-1,selectedConfig=null;
     if(coreRadiometry) for(let i=0;i<next.length;i++){
       const config=coreRadiometry(next[i]);if(config===null)continue;
@@ -364,7 +401,7 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     }
     const job = { radiometryIndex:selectedIndex,radiometryConfig:selectedConfig,macro, count, quality, descriptors: next, samples: new Array(next.length).fill(null),
       cell, cellKey: cellKey(cell), centers: null, cacheBatch, generation: ++sampleGeneration, explicit: true,
-      stage: 'samples', sampleIndex: 0, sampler: null, commonPointCount: commonCount * count,
+      stage: 'samples', sampleIndex: 0, sampler: null, commonPointCount,
       sampleBytes: 0, geometryBytes: 0, attributes: null, descriptorIndex: 0, pointIndex: 0, pointOffset: 0,
       createdAt: performance.now(), slices: 0, workMs: 0, maxSliceMs: 0,
       timer: null, waiters: [], prepareFrame: null };
@@ -415,8 +452,8 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
         }
         if (job.sampleIndex === job.descriptors.length) { job.stage = 'attributes'; continue; }
         if (!job.sampler) {
-          job.sampler = createLegacyGalaxySampler(job.descriptors[job.sampleIndex], job.count, stellarPopulation ? stellarPopulation(job.descriptors[job.sampleIndex]) : null);
-          job.sampleBytes += job.count * 7 * Float32Array.BYTES_PER_ELEMENT;
+          job.sampler = createLegacyGalaxySampler(job.descriptors[job.sampleIndex], sampleCountFor(job.descriptors[job.sampleIndex],job.count,structures), stellarPopulation ? stellarPopulation(job.descriptors[job.sampleIndex]) : null);
+          job.sampleBytes += sampleCountFor(job.descriptors[job.sampleIndex],job.count,structures) * 7 * Float32Array.BYTES_PER_ELEMENT;
         }
         if (job.sampler.step(64)) {
           const sample = job.sampler.result;
@@ -440,26 +477,27 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
         if (job.descriptorIndex === job.samples.length) {
           job.stage = 'positions'; job.descriptorIndex = job.pointIndex = job.pointOffset = 0; continue;
         }
-        const sample = job.samples[job.descriptorIndex], end = Math.min(job.count, job.pointIndex + 64);
+        const sample = job.samples[job.descriptorIndex], end = Math.min(sample.sizes.length, job.pointIndex + 64);
+        const representationWeight=job.count/sample.sizes.length;
         const colors = job.attributes.color.array, sizes = job.attributes.pointRadius.array;
         const indices = job.attributes.descriptorIndex?.array;
         for (let i = job.pointIndex; i < end; i++) {
           const out = job.pointOffset + i, out3 = out * 3, in3 = i * 3;
-          colors[out3] = sample.colors[in3]; colors[out3 + 1] = sample.colors[in3 + 1]; colors[out3 + 2] = sample.colors[in3 + 2];
+          colors[out3] = sample.colors[in3]*representationWeight; colors[out3 + 1] = sample.colors[in3 + 1]*representationWeight; colors[out3 + 2] = sample.colors[in3 + 2]*representationWeight;
           sizes[out] = sample.sizes[i];
           if (indices) indices[out] = job.descriptorIndex;
         }
         job.pointIndex = end;
-        if (end === job.count) { job.pointOffset += job.count; job.descriptorIndex++; job.pointIndex = 0; }
+        if (end === sample.sizes.length) { job.pointOffset += sample.sizes.length; job.descriptorIndex++; job.pointIndex = 0; }
       } else if (job.stage === 'positions') {
         if (!job.centers) job.centers = job.descriptors.map(descriptor => galaxyRelativeCenter(descriptor, job.cell, gridCells));
         while (job.descriptorIndex < job.samples.length && !job.samples[job.descriptorIndex]) job.descriptorIndex++;
         if (job.descriptorIndex === job.samples.length) { job.stage = 'ready'; break; }
         const sample = job.samples[job.descriptorIndex], center = job.centers[job.descriptorIndex];
-        const end = Math.min(job.count, job.pointIndex + 64), positions = job.attributes.position.array;
+        const end = Math.min(sample.sizes.length, job.pointIndex + 64), positions = job.attributes.position.array;
         for (let i = job.pointIndex * 3; i < end * 3; i++) positions[job.pointOffset * 3 + i] = sample.positions[i] + center[i % 3];
         job.pointIndex = end;
-        if (end === job.count) { job.pointOffset += job.count; job.descriptorIndex++; job.pointIndex = 0; }
+        if (end === sample.sizes.length) { job.pointOffset += sample.sizes.length; job.descriptorIndex++; job.pointIndex = 0; }
       }
     } while (performance.now() < deadline);
     const elapsed = performance.now() - start;
@@ -491,7 +529,10 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     const start = performance.now(), hazeStart = start;
     // Haze creation is deliberately still measured at its existing owner. It
     // is not included in the sliced legacy sampler/assembly budget.
-    if (job.macro !== lastMacro) haze.userData.setDescriptors(job.descriptors);
+    if (job.macro !== lastMacro) {
+      haze.userData.setDescriptors(job.descriptors);
+      if(supportFade) for(let i=0;i<job.descriptors.length;i++) material.uniforms.portraitHosts.value[i]=job.descriptors[i].portrait?1:0;
+    }
     stats.hazePublishMs = performance.now() - hazeStart;
     geometry.dispose();
     for (const name in job.attributes) geometry.setAttribute(name, job.attributes[name]);
@@ -586,8 +627,8 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
       for (let j = 0; j < descriptors.length; j++) {
         const sample = samples[j], center = centers[j];
         if (!sample) continue;
-        for (let i = 0; i < lastCount * 3; i++) positions[pointOffset * 3 + i] = sample.positions[i] + center[i % 3];
-        pointOffset += lastCount;
+        for (let i = 0; i < sample.sizes.length * 3; i++) positions[pointOffset * 3 + i] = sample.positions[i] + center[i % 3];
+        pointOffset += sample.sizes.length;
       }
       geometry.attributes.position.needsUpdate = true; lastCell = key; stats.rebuilds++;
     }
@@ -618,11 +659,11 @@ export function createCosmos({ seed = 'lonelysky', descriptorProvider = describe
     const activePoints = lastCount ? geometry.attributes.position.count : 0;
     stats.particles=activePoints+haze.userData.stats.stars;
     stats.starBufferBytes=haze.userData.stats.starBufferBytes;
-    stats.maxParticles=(structures?capacity*PARTICLES_PER_GALAXY:MAX_COSMOS_PARTICLES)
-      +haze.userData.stats.starCapacity-haze.userData.stats.media*PARTICLES_PER_GALAXY;
+    stats.maxParticles=commonPointCapacity
+      +haze.userData.stats.starCapacity-haze.userData.stats.media*maximumCommonPointsPerDescriptor;
     stats.batches = home ? 0 : Number(activePoints > 0) + volumes;
     if (publishedJob) settleJob(publishedJob, null, true);
   };
-  group.userData.dispose = () => { if (disposed) return; disposed = true; cancelPreparation(abortError('Cosmos disposed')); failure = null; geometry.dispose(); for (const name in geometry.attributes) geometry.deleteAttribute(name); material.dispose(); haze.userData.dispose(); if (supportFade) material.uniforms.structureWeights.value = null; supportVisibility = null; group.clear(); samples = []; descriptors = []; centers = []; sampleCache.clear(); stats.sampleCacheBytes = stats.activeSampleBytes = stats.activeGeometryBytes = stats.starBufferBytes = 0; stats.visible = false; stats.batches = 0; };
+  group.userData.dispose = () => { if (disposed) return; disposed = true; cancelPreparation(abortError('Cosmos disposed')); failure = null; geometry.dispose(); for (const name in geometry.attributes) geometry.deleteAttribute(name); material.dispose(); haze.userData.dispose(); if (supportFade) {material.uniforms.structureWeights.value = null;material.uniforms.portraitHosts.value = null;} supportVisibility = null; group.clear(); samples = []; descriptors = []; centers = []; sampleCache.clear(); stats.sampleCacheBytes = stats.activeSampleBytes = stats.activeGeometryBytes = stats.starBufferBytes = 0; stats.visible = false; stats.batches = 0; };
   return group;
 }

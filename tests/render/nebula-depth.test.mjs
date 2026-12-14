@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { createNebula } from '../../src/render/nebula.js';
 import { NebulaRenderPass } from '../../src/render/nebula-render-pass.js';
+import { planetMaterial,atmosphereMaterial } from '../../src/render/materials.js';
 
 function fixture(options) {
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(55, 1, .5, 220000);
@@ -71,6 +72,25 @@ function fixture(options) {
       if (o.material) for (const material of [o.material].flat()) material.dispose();
     }); } };
 }
+
+test('streaming planets retain opaque depth coverage in front of optical volumes',()=>{
+  const f=fixture(),material=planetMaterial({kind:'rock',seed:1,radius:100,colorA:0x668899,colorB:0xaabbcc});
+  const air=atmosphereMaterial(0x668899);
+  f.add('fading planet',material);f.add('translucent air',air);
+  try{
+    assert.equal(material.alphaHash,true);assert.equal(material.transparent,false);
+    for(const visibility of [.9999091460814943,.5,.0001]){
+      material.uniforms.visibility.value=visibility;f.draws.length=0;
+      f.pass.render(f.renderer,null,f.target,.016,false);
+      assert.equal(material.depthWrite,true);
+      assert.ok(f.draws[0].visible.includes('fading planet'));
+      assert.ok(!f.draws[1].visible.includes('fading planet'));
+      assert.ok(!f.draws[0].visible.includes('translucent air'));
+      assert.ok(f.draws[1].visible.includes('translucent air'));
+      assert.equal(material.uniforms.visibility.value,visibility);
+    }
+  }finally{f.dispose();}
+});
 
 test('depth composition shades surfaces and sorted transparencies once and samples a separate depth snapshot', () => {
   const f = fixture();
@@ -304,7 +324,7 @@ test('depth unprojection follows translated, rotated and rebased nebula transfor
     volume.userData.setSceneDepth(new THREE.DepthTexture(64, 32), 64, 32, f.camera);
     const actual = ndc.clone().applyMatrix4(volume.material.uniforms.uClipToLocal.value);
     assert.ok(actual.distanceTo(point) < 1e-8);
-    assert.equal(f.nebula.userData.stats.steps, 48);
+    assert.equal(f.nebula.userData.stats.steps, 96);
     assert.equal(f.nebula.userData.isInView(f.camera), true);
     f.camera.position.addScalar(1e5); f.nebula.position.addScalar(1e5);
     assert.equal(f.nebula.userData.isInView(f.camera), true);

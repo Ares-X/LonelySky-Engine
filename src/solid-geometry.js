@@ -69,6 +69,14 @@ function slabDistance(part, x, y, z, out, scratch) {
     }
     horizontal = -nearest;
   }
+  // An angular face has a constant analytic plane normal while its closest
+  // point projects inside the finite radial segment. Surface subtraction at
+  // a point root can lose that direction even when its residual is nonzero.
+  let gapFace=false,gapNX=0,gapNZ=0;
+  if(feature==='gap-minus'||feature==='gap-plus'){
+    const a=part.gapCenter+(feature==='gap-plus'?gap:-gap),c=Math.cos(a),s=Math.sin(a),along=x*c+z*s;
+    if(along>=part.innerRadius&&along<=part.outerRadius){const sign=feature==='gap-plus'?-1:1;gapFace=true;gapNX=-s*sign;gapNZ=c*sign;}
+  }
   const qy = Math.max(part.minY, Math.min(part.maxY, y));
   const vertical = y < part.minY ? part.minY - y : y > part.maxY ? y - part.maxY : -Math.min(y - part.minY, part.maxY - y);
   let nx, ny, nz;
@@ -82,7 +90,7 @@ function slabDistance(part, x, y, z, out, scratch) {
         // within rounding error of zero. Subtracting two surface coordinates
         // first would normalize cancellation noise at a radius-zero sweep.
         const sign = feature === 'inner' ? -1 : 1; nx = sign * (r ? x / r : 1); nz = sign * (r ? z / r : 0);
-      }else{
+      }else if(gapFace){nx=gapNX;nz=gapNZ;}else{
         nx=qx-x;nz=qz-z;
         if(nx===0&&nz===0){const a=part.gapCenter+(feature==='gap-plus'?gap:-gap),sign=feature==='gap-plus'?-1:1;nx=-Math.sin(a)*sign;nz=Math.cos(a)*sign;}
       }
@@ -92,7 +100,8 @@ function slabDistance(part, x, y, z, out, scratch) {
     if(horizontal>0&&(feature==='inner'||feature==='outer')){
       const radialSign=feature==='inner'?-1:1;
       nx=radialSign*(r?x/r:1)*horizontal;nz=radialSign*(r?z/r:0)*horizontal;
-    }else{nx=horizontal>0?x-qx:0;nz=horizontal>0?z-qz:0;}
+    }else if(horizontal>0&&gapFace){nx=gapNX*horizontal;nz=gapNZ*horizontal;}
+    else{nx=horizontal>0?x-qx:0;nz=horizontal>0?z-qz:0;}
     out.distance = Math.hypot(nx, ny, nz);
     if (vertical > 0) feature = horizontal > 0 ? capFeatures[feature][y < part.minY ? 0 : 1] : (y < part.minY ? 'bottom' : 'top');
   }
@@ -126,10 +135,13 @@ export function solidDistance(solid, point, out = makeDistance(), workspace = cr
   } else {
     out.distance = Infinity;
     for (let i = 0; i < shape.parts.length; i++) {
-      const d = workspace.partDistance;
-      slabDistance(shape.parts[i], p[0], p[1], p[2], d, workspace.scratch);
-      if (d.distance < out.distance) {
-        out.distance = d.distance; out.normal[0] = d.normal[0]; out.normal[1] = d.normal[1]; out.normal[2] = d.normal[2]; out.feature = d.feature; out.part = i;
+      const part=shape.parts[i],sections=part.sections,count=sections?sections.length:1;
+      for(let section=0;section<count;section++){
+        const d = workspace.partDistance;
+        slabDistance(sections?sections[section]:part, p[0], p[1], p[2], d, workspace.scratch);
+        if (d.distance < out.distance) {
+          out.distance = d.distance; out.normal[0] = d.normal[0]; out.normal[1] = d.normal[1]; out.normal[2] = d.normal[2]; out.feature = d.feature; out.part = i;
+        }
       }
     }
     for (let i = 0; i < shape.parts.length; i++) {
@@ -345,7 +357,9 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
   // Its bound avoids rescanning all mesh faces or reserving an entire world's
   // roots in the hot path. Slab/lattice linear roots retain their own bound.
   const hasTerrain=solid.shape.type==='compound'&&solid.shape.terrainGroups?.length>0;
-  const capacity=((solid.shape.type==='sphere'?1:solid.shape.parts.length)+(hasLattice?MAX_LATTICE_SWEEP_CELLS:0))*128+(hasTerrain?maxIterations:0)+1;
+  let sectionCount=1;
+  if(solid.shape.type!=='sphere'){sectionCount=0;for(const part of solid.shape.parts)sectionCount+=part.sections?part.sections.length:1;}
+  const capacity=(sectionCount+(hasLattice?MAX_LATTICE_SWEEP_CELLS:0))*128+(hasTerrain?maxIterations:0)+1;
   if (capacity > w.candidates.length) w.candidates = new Float64Array(capacity);
   w.pointMode = radius === 0 && hasTerrain;
   if (w.pointMode) {
@@ -380,7 +394,10 @@ export function sweepSolid(solid, start, end, radius = 8, { maxIterations = 3276
   try {
     if (solid.shape.type === 'sphere') pointRoots(w, p[0], p[1], p[2], d[0], d[1], d[2], radius + solid.shape.radius);
     else {
-      for (const part of solid.shape.parts) slabRoots(w, part, p, d, radius);
+      for (const part of solid.shape.parts) {
+        if(part.sections){for(const section of part.sections)slabRoots(w,section,p,d,radius);}
+        else slabRoots(w,part,p,d,radius);
+      }
       w.latticeCells=0;
       for(const part of solid.shape.parts)if(part.surfaceLattice&&!visitRingSurfaceSweep(part.surfaceLattice,p,d,radius,w.lattice,latticeRoots,w)){
         result.status='failed';result.reason=w.lattice.reason;result.fraction=0;result.safeFraction=0;return result;

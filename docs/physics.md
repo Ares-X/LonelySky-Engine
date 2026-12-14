@@ -77,7 +77,7 @@ an array of spheres. A sphere has:
 | `id`, `name` | Optional caller metadata, passed through in source/contact records |
 | `influence` | Optional positive gravity cutoff in world units |
 | `mu` | Optional positive gravitational parameter, in world units³/s² |
-| `orbit` | Optional elliptic two-body elements about the fixed `position` focus |
+| `orbit` | Elliptic elements with an optional moving focus described by `orbit.parentOrbit`; `position` is the fixed system anchor |
 | `collisionClearance` | Optional finite envelope radius that can widen the default clearance |
 
 The provider is a trusted simulation-data boundary: it must return valid,
@@ -398,38 +398,17 @@ cannot paint flat islands onto that surface. The old-gold theme remains dry.
 The 64 support spheres share a second row of the lattice metadata texture,
 adding 1024 bytes while releasing 64 uniform vectors.
 
-Cloud billows use a leased, stationary 128-cubed RGBA8 density tile: 8 MiB at the
-base level, 9,586,980 bytes including mip levels, with an 8192-world-unit period.
-Four coverage knots store nonlinear density before mip averaging; the shader
-interpolates these stored densities instead of applying a threshold to averaged
-potential. A connected periodic gradient potential and calibrated marginal
-distribution form the tile. The sole height owner sets `C=1-z`, where
-`z=(altitude/H-base(weather))/1.10`, with a smooth lower condensation edge over
-the first .09 of that interval. The support of each puff contracts with height;
-no independent spatial cluster or final flat-top profile cuts it again.
-Piecewise-linear knot weights and the lower-edge polynomial have a shared
-analytic integral. Their joint weights are averaged over the finite radial
-height box before the one 3D lookup. Four actual tile means and measured
-weather coverage/weighted-base expectations supply unresolved density.
-This is a four-knot optical shape model and finite height-box filtering,
-not a physical condensation solver or exact curved-ray quadrature.
-
-The measured density normalizer is 2.526363685071026. Broad four-theme column
-mass sums match the earlier model; an independent fixed ring has 12--18% less
-column mass, more nonzero columns and lower peak optical depths. These changes
-are retained as limits of the calibration, not conservation or performance
-claims. The weighted-base approximation's measured profile L1 error is
-.73--3.59%. Texture storage and texel bandwidth remain fourfold the original
-R8 model, and active support changes can also change GPU work. Each active ring
-may also own a cylindrical RG8 weather
-cache, 4096 or 8192 by 128 texels (1 or 2 MiB), generated from the same analytic
-weather field. A stationary 13,000-unit warp bends the original 6,500-unit
-coverage field; analytic evaluation and baking consume the same field. It uses
-four noise evaluations per bake texel instead of one, while the density path
-no longer evaluates an independent cluster. Interpolation and quantization are approximations, not identical
-images. This cache covers weather/coverage only, not three-dimensional billows
-or the complete cloud column; unsupported dimensions or texture capacity retain
-the analytic path.
+Habitat cloud weather is sampled directly in a body-fixed circular domain at
+6,500 world units. Climate selects the coverage thresholds. Billows use
+one 850-unit noise octave and a second octave at about 274 units. The projected
+footprint skips unresolved octaves and blends their condensation to spatial
+means. The four density knots are successive smooth thresholds of that field.
+The height model expands a sparse base into the middle of the cloud before
+contracting toward the top. Its analytic knot integrals filter the radial
+height range for reflection and solar queries. A bounded wind offset advances
+from the host's celestial clock and translates the same weather and billow
+fields used for viewing, directional extinction, reflection and ground shadow.
+This is an optical approximation for animated cloud shapes.
 
 The body group owns one full-resolution optical reconstruction for its nearest
 visible habitat: one raw MRT and two history MRTs total 72 bytes/pixel
@@ -457,8 +436,9 @@ those lanes become subpixel. A quadratic limb-darkening profile and optional
 host-map luminance modulate that emission. These are optical art approximations;
 there is no convection, magnetic-field or stellar-atmosphere simulation.
 
-The habitat view uses eight air points and 96 stratified cloud points, with six solar
-samples per cloud-light query. Monte Carlo view points have no additional
+The habitat view uses up to eight air points and 96 stratified cloud points, with
+up to six solar samples per cloud-light query. Integration stops once remaining
+transmittance falls below 0.002, bounding the omitted opacity by 0.002. Monte Carlo view points have no additional
 along-path density smoothing; fixed paired Gauss reflection and solar queries
 retain segment filtering. The shared view/reflection direct-light source uses
 relative `0.8 HG(0.65) + 0.2 HG(-0.25)`, with angular average 1 and cosine
@@ -608,9 +588,14 @@ The reference plane is right-handed XY with +Z normal, rotated by
 `Rz(ascendingNode) Rx(inclination) Rz(argumentOfPeriapsis)`. The result includes
 relative position, velocity, acceleration and the conservative periapsis
 acceleration maximum. This does not solve perturbations, precession or N-body
-interactions. `evaluateBodyState(body, timeSeconds)` adds the fixed focus in
-`body.position`; a missing/null orbit denotes a stationary body. Returned states
-are independent snapshots.
+interactions. `evaluateBodyState(body, timeSeconds)` translates by the fixed system
+anchor in `body.position`. A moon can additionally specify `body.orbit.parentOrbit`,
+the planet's own elements. Both ellipses are expressed in the same inertial axes
+and sampled at the same time. Their positions, velocities and accelerations add.
+The acceleration bound sums their periapsis bounds. Radius, anomalies and period
+refer to the orbit about the immediate parent. `orbitExtent(orbit)` bounds displacement
+from the system anchor by summing apoapsis distances. A missing/null orbit denotes
+a stationary body. Returned states are independent snapshots.
 
 For a repeated consumer, `createBodyStateSampler(body)` validates and snapshots
 the descriptor once and prepares its invariant orbital rates/orientation. Its

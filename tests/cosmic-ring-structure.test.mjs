@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {cosmicRingParts,describeCosmicBody} from '../src/cosmic-bodies.js';
 import {createSolidWorkspace,solidDistance,sweepSolid} from '../src/solid-geometry.js';
 
@@ -50,7 +51,6 @@ test('main spine is deep attached geometry and its supporting spans vary in widt
   for(let index=0;index<supports.length;index++){
     assert.ok(widths[index]>=6000&&widths[index]<=12000);
     assert.ok(reaches[index]>=.035&&reaches[index]<=.05);
-    close(solid.shape.parts[34+index].outerRadius-supports[index].outerRadius,128);
   }
   assert.ok(Math.max(...widths)-Math.min(...widths)>5000);
   assert.ok(Math.max(...reaches)-Math.min(...reaches)>.0125);
@@ -76,7 +76,32 @@ test('shoulder decks have continuous solid faces and CCD while the layered bays 
   assert.ok(solidDistance(solid,polar(radius*1.032,phase)).distance>6000,'the exterior bounds are not a solid cylinder');
 });
 
-test('a close-range cabinet has 128 units of solid relief above its attached support',()=>{
+test('exterior shoulder crossbeams share attached finite geometry with zero/ship-radius CCD',()=>{
+  const solid=ring(),parts=solid.shape.parts,{radius,halfWidth,thickness}=dimensions,w=radius*halfWidth,t=radius*thickness;
+  const attachments=parts.slice(34,-3),beams=attachments.filter(p=>p.minY< -w||p.maxY>w),cabinets=attachments.filter(p=>p.minY>=-w&&p.maxY<=w);
+  assert.equal(beams.length,20);assert.equal(cabinets.length,4);assert.ok(parts.length<=64);
+  // This fixture protects the pre-existing six core sections, rails, supports,
+  // decks and spine, including their original shared lattice metadata.
+  const unchanged=cosmicRingParts(dimensions);assert.equal(createHash('sha256').update(JSON.stringify([...unchanged.slice(0,34),...unchanged.slice(-3)])).digest('hex'),'43ccd3f0a031a3e73eefaef1a024f83d31fb86348a2b62557251369ef2648bf9');
+  for(const beam of beams){
+    const support=parts.slice(10,34).find(p=>p.gapCenter===beam.gapCenter&&p.outerRadius===beam.outerRadius),side=beam.maxY>w?1:-1,deck=parts[side>0?59:58],angle=beam.gapCenter-Math.PI;
+    assert.ok(support,'each finite crossbeam joins an existing support anchor');assert.ok(beam.innerRadius>radius+t,'exterior structure stays outside the inner landscape');
+    assert.ok(Math.PI-beam.gapHalfAngle<Math.PI-support.gapHalfAngle,'the beam remains within the admitted angular support');
+    for(const other of [support,deck]){
+      const low=Math.max(beam.innerRadius,other.innerRadius),high=Math.min(beam.outerRadius,other.outerRadius),minY=Math.max(beam.minY,other.minY),maxY=Math.min(beam.maxY,other.maxY);assert.ok(high>low&&maxY>minY,'positive radial/axial overlap');
+      const point=polar((low+high)/2,angle,(minY+maxY)/2);for(const part of [beam,other])assert.ok(solidDistance({position:[0,0,0],shape:{type:'compound',parts:[part]}},point).distance<0);
+    }
+  }
+  for(const side of [-1,1]){
+    const beam=beams.find(p=>side>0?p.maxY>w:p.minY< -w),part=parts.indexOf(beam),angle=beam.gapCenter-Math.PI,r=(beam.innerRadius+beam.outerRadius)/2,top=side>0?beam.maxY:beam.minY;
+    for(const shipRadius of [0,7]){const hit=sweepSolid(solid,polar(r,angle,top+side*2000),polar(r,angle,top-side*2000),shipRadius);assert.equal(hit.status,'hit',hit.reason);assert.equal(hit.part,part);close(hit.fraction,(2000-shipRadius)/4000,1e-8);assert.ok(hit.normal[1]*side>.99999);}
+    const y=side*(w+800),radial=sweepSolid(solid,polar(beam.outerRadius+2000,angle,y),polar(beam.outerRadius-2000,angle,y),7);assert.equal(radial.status,'hit',radial.reason);assert.equal(radial.part,part);close(radial.fraction,1993/4000,1e-8);
+    const edge=angle+Math.PI-beam.gapHalfAngle,da=1500/r,angular=sweepSolid(solid,polar(r,edge+da,y),polar(r,edge-da,y),7);assert.equal(angular.status,'clear','the real side channel replaces the old solid shoulder wall');
+    const web=sweepSolid(solid,polar(r,edge-da,y),polar(r,angle,y),7);assert.equal(web.status,'hit',web.reason);assert.equal(web.part,part);assert.match(web.feature,/gap/);
+  }
+});
+
+test('retained service cabinets keep 128 units of solid relief above their attached supports',()=>{
   const solid=ring(),support=solid.shape.parts[10],cabinet=solid.shape.parts[34];
   const angle=cabinet.gapCenter-Math.PI,y=(cabinet.minY+cabinet.maxY)/2;
   close(cabinet.outerRadius-support.outerRadius,128);

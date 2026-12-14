@@ -1,9 +1,25 @@
-import {NATURAL_RING,createNaturalRingQueryWorkspace} from '../natural-ring.js';
+import {NATURAL_RING,NATURAL_RING_SURFACE_LIGHT_GLSL,createNaturalRingQueryWorkspace} from '../natural-ring.js';
 import {configureScannedRockStandardMaterial,createScannedRockBatch} from './scanned-rock-batch.js';
-export function configureNaturalRingStandardMaterial(material,uniforms){configureScannedRockStandardMaterial(material,uniforms,NATURAL_RING.fadeStart,NATURAL_RING.fadeEnd);}
+export function configureNaturalRingStandardMaterial(material,uniforms){
+  configureScannedRockStandardMaterial(material,uniforms,NATURAL_RING.fadeStart,NATURAL_RING.fadeEnd);
+  applyRingLighting(material);
+}
+function applyRingLighting(material){
+  const baseCompile=material.onBeforeCompile,baseKey=material.customProgramCacheKey();
+  material.onBeforeCompile=shader=>{
+    baseCompile(shader);
+    shader.fragmentShader=shader.fragmentShader.replace('varying vec3 vRockPoint,vRockRelative;',
+      `varying vec3 vRockPoint,vRockRelative;\nuniform float uRingPhase;\n${NATURAL_RING_SURFACE_LIGHT_GLSL}`);
+    shader.fragmentShader=shader.fragmentShader.replace('directLight.color=vec3(1.05*PI)*(rockShadow ? .025 : 1.);',
+      'directLight.color=vec3(1.05*PI)*naturalRingSunTransmission(vRockPoint/uRadius);');
+  };
+  material.customProgramCacheKey=()=>`${baseKey}:ring-single-scatter-v2`;
+}
 export function createScannedNaturalRingDebris({field}){
   let assets=field.renderAssets;
   const group=createScannedRockBatch({assets,capacity:648,fadeStart:NATURAL_RING.fadeStart,fadeEnd:NATURAL_RING.fadeEnd,name:'Natural scanned rock ring — STATIC_NO_ORBIT'});
+  group.userData.batchUniforms.uRingPhase={value:0};
+  for(const mesh of group.children)applyRingLighting(mesh.material);
   let work=createNaturalRingQueryWorkspace(648);const cameraLocal=[0,0,0],anchor=[0,0,0];
   let lastBody=null,lastX=NaN,lastZ=NaN,lastRevision=-1,disposed=false;
   const stats=group.userData.stats;Object.assign(stats,{mode:NATURAL_RING.mode,surface:'SCANNED_FINE_CCD',tiles:0,rebuilds:0,fineProjectedRadiusPixels:assets.fineProjectedRadiusPixels,fineTriangles:assets.metrics.fineTriangles,coarseTriangles:assets.metrics.coarseTriangles,bodyId:null});
@@ -20,6 +36,7 @@ export function createScannedNaturalRingDebris({field}){
     const r=Math.hypot(cameraLocal[0],cameraLocal[2]);if(Math.abs(cameraLocal[1])>64+1800||r<body.radius*1.25-1800||r>body.radius*2.1+1800){clear();return;}
     const x=Math.floor(cameraLocal[0]/512),z=Math.floor(cameraLocal[2]/512),changed=body.id!==lastBody||x!==lastX||z!==lastZ||field.revision!==lastRevision;
     if(changed){field.visible(body,cameraLocal,sectorIndex,work);anchor[0]=(x+.5)*512;anchor[1]=0;anchor[2]=(z+.5)*512;lastBody=body.id;lastX=x;lastZ=z;lastRevision=field.revision;stats.rebuilds++;}
+    group.userData.batchUniforms.uRingPhase.value=body.phase;
     group.userData.setViewport(viewportHeight,pixelRatio);
     group.userData.upload(work,camera,body,cameraLocal,anchor,changed);
     stats.instances=work.count;stats.tiles=work.tiles;stats.bodyId=body.id;

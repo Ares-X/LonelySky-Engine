@@ -1,5 +1,6 @@
 import {randomFromSeed,hashSeed} from './random.js';
 import {buildTerrainMesh} from './mesh-terrain.js';
+import {RING_HABITAT_FIELD_VERSION,ringHabitatNoise as noise,ringHabitatPatchBurial,createRingHabitatSourceProfile} from './ring-habitat-field.js';
 
 const TAU=Math.PI*2,TOP_X=33,TOP_Y=17,BASE_X=9,BASE_Y=2;
 const CLIMATES=new Map([['silver-dust',0],['dark-rift',1],['old-gold',2],['tidal-islands',3]]);
@@ -14,16 +15,6 @@ export const RING_HABITAT_ECOLOGY=freeze([
   {forestCeiling:2400,snowLine:2900,treeDensity:.8},
 ]);
 const smooth=t=>t*t*(3-2*t);
-function noise(x,y,seed){
-  const ix=Math.floor(x),iy=Math.floor(y),fx=smooth(x-ix),fy=smooth(y-iy);
-  const sample=(a,b)=>{
-    let h=Math.imul(a^seed,0x9e3779b1)^Math.imul(b,0x85ebca6b);
-    h=Math.imul(h^(h>>>16),0x7feb352d);h=Math.imul(h^(h>>>15),0x846ca68b);
-    return ((h^(h>>>16))>>>0)/2147483648-1;
-  };
-  const a=sample(ix,iy),b=sample(ix+1,iy),c=sample(ix,iy+1),d=sample(ix+1,iy+1);
-  return (a+(b-a)*fx)*(1-fy)+(c+(d-c)*fx)*fy;
-}
 function perimeter(nx,ny,offset=0){
   const result=[];
   for(let x=0;x<nx-1;x++)result.push(offset+x);
@@ -403,69 +394,20 @@ function refineRockFaces(vertices,faces,vertexUV,surfaceKinds,center,inner,seed,
   return refined;
 }
 function meshPatch({inner,angle,minAngle,maxAngle,minY,maxY,sources,depth,seed}){
-  const span=maxAngle-minAngle,step=span/(TOP_X-1),baseStep=span/(BASE_X-1);
-  // Both triangulated layers stay inside the curved core at their boundary.
-  // A single planar bottom across the full patch would hang below the floor.
-  const topBurial=inner*(1/Math.cos(step/2)-1)+Math.min(24,depth*.08);
-  const bottomBurial=(inner+topBurial+Math.min(32,depth*.12))/Math.cos(baseStep/2)-inner;
+  const span=maxAngle-minAngle;
+  const {topBurial,bottomBurial}=ringHabitatPatchBurial({inner,depth,minAngle,maxAngle});
   if(bottomBurial>depth*2)return null;
   const center=[Math.cos(angle)*inner,(minY+maxY)/2,Math.sin(angle)*inner];
-  const vertices=[],faces=[],noiseSeed=hashSeed(`${seed}:height-grid-v1`);
-  const spacing=Math.max(inner*step,(maxY-minY)/(TOP_Y-1));
-  const ridgeSeeds=sources.map((_,index)=>hashSeed(`${seed}:branch-ridge-v1:${index}`));
+  const vertices=[],faces=[];
+  const profile=createRingHabitatSourceProfile({inner,angle,minAngle,maxAngle,minY,maxY,sources,depth,seed});
   function point(phi,y,height){
     const radial=inner-height;
     vertices.push([radial*Math.cos(phi)-center[0],y-center[1],radial*Math.sin(phi)-center[2]]);
   }
-  function height(phi,y){
-    let result=0;
-    for(let index=0;index<sources.length;index++){
-      const source=sources[index],first=source.peaks[0],last=source.peaks[1];
-      const tangent=(phi-source.angle)*inner,axis=y-source.y;
-      const u=tangent*source.cr+axis*source.sr,v=-tangent*source.sr+axis*source.cr;
-      const along=(u-first[0])/(last[0]-first[0]),at=Math.max(0,Math.min(1,along));
-      const beyond=Math.max(first[0]-u,u-last[0],0)/(source.length*.32);
-      if(beyond>=1)continue;
-      const endEnvelope=(1-beyond*beyond)**2;
-      const bendScale=Math.max(source.length*.65,spacing*3);
-      const crestV=first[1]+(last[1]-first[1])*at
-        +source.width*.12*noise(u/bendScale,source.angle*7,ridgeSeeds[index]);
-      const saddle=Math.sin(Math.PI*at)**2;
-      const crestHeight=(first[2]+(last[2]-first[2])*at)*(1-.24*saddle);
-      // A crest has a finite cross-slope rather than the zero summit
-      // derivative of an elliptical dome. Broad shoulders stay resolvable
-      // by this mesh; no sub-grid spikes or extra normal-only relief.
-      const halfWidth=Math.max(source.width*.55,spacing*.85);
-      const main=crestHeight*endEnvelope*Math.max(0,1-Math.abs(v-crestV)/halfWidth)**1.35;
-      const branchAt=(u-first[0])/(last[0]-first[0]+source.length*.2);
-      let branch=0;
-      if(branchAt>=0&&branchAt<=1){
-        const sign=(ridgeSeeds[index]&1)?1:-1;
-        const branchV=crestV+sign*source.width*.7*branchAt;
-        const branchWidth=Math.max(source.width*.3,spacing*.75);
-        branch=crestHeight*.7*(1-branchAt*branchAt)
-          *Math.max(0,1-Math.abs(v-branchV)/branchWidth)**1.35;
-      }
-      // One broad oblique valley connects the saddle to the flank. Its
-      // width is at least two grid intervals, so its depth is actual mesh
-      // geometry rather than unresolved, alternating sample noise.
-      const valleyU=(first[0]+last[0])/2+(v-crestV)*.35;
-      const valleyWidth=Math.max(spacing*1.1,Math.min(3500,source.length*.18));
-      const valley=Math.max(0,1-Math.abs(u-valleyU)/valleyWidth);
-      const cut=Math.min(500,crestHeight*.2)*valley*valley
-        *Math.min(1,Math.abs(v-crestV)/(halfWidth*.5));
-      const candidate=Math.max(0,Math.max(main,branch)-cut);
-      if(candidate===0)continue;
-      const overlap=Math.max(0,80-Math.abs(result-candidate))/80;
-      result=Math.max(result,candidate)+overlap*overlap*20;
-    }
-    const x=(phi-angle)*inner,coarse=Math.max(4500,spacing*3),detail=Math.max(1800,spacing*1.8);
-    return Math.min(3000,result*(.9+.1*noise(x/coarse,y/coarse,noiseSeed)+.035*noise(x/detail,y/detail,noiseSeed^0x7ac39d)));
-  }
   for(let y=0;y<TOP_Y;y++)for(let x=0;x<TOP_X;x++){
     const phi=minAngle+span*x/(TOP_X-1),axis=minY+(maxY-minY)*y/(TOP_Y-1);
     const edge=smooth(Math.min(1,Math.min(x,TOP_X-1-x)/2))*smooth(Math.min(1,Math.min(y,TOP_Y-1-y)/2));
-    point(phi,axis,height(phi,axis)*edge-topBurial*(1-edge));
+    point(phi,axis,profile.sampleBaseHeight(phi,axis)*edge-topBurial*(1-edge));
   }
   for(let y=0;y<TOP_Y-1;y++)for(let x=0;x<TOP_X-1;x++){
     const a=y*TOP_X+x,b=a+1,c=a+TOP_X,d=c+1;
@@ -502,8 +444,12 @@ function meshPatch({inner,angle,minAngle,maxAngle,minY,maxY,sources,depth,seed})
  * rock surfaces with two conforming microgeometry levels. Patches remain
  * within 2048 vertices / 4096 triangles. CPU
  * and GPU share one closed mesh/BVH; no overlapping additional rock shells.
+ * Opt-in regions mode keeps the same candidate/admission RNG stream but emits
+ * compact immutable halo-field-v1 site recipes, with no eager terrain mesh.
+ * Lengths are scene L; canonical field/region owners build geometry lazily.
  */
-export function createRingHabitat({radius,halfWidth,thickness,phase,broken,parts,theme,seed}){
+export function createRingHabitat({radius,halfWidth,thickness,phase,broken,parts,theme,seed,terrainMode='legacy'}){
+  if(terrainMode!=='legacy'&&terrainMode!=='regions')throw new TypeError('Unsupported ring habitat terrain mode');
   if(![radius,halfWidth,thickness,phase].every(Number.isFinite)||radius<=0||halfWidth<=0||halfWidth>=1||thickness<=0||thickness>=1/1.45||typeof broken!=='boolean')throw new RangeError('Invalid ring habitat cross section');
   if(!Array.isArray(parts)||parts.length<3)throw new TypeError('Ring habitat requires the three original core slabs');
   const depth=radius*thickness,inner=radius-depth,outer=radius+depth,core=parts.slice(0,3);
@@ -514,7 +460,7 @@ export function createRingHabitat({radius,halfWidth,thickness,phase,broken,parts
     const last=bands[bands.length-1];
     if(last&&part.minY<=last[1])last[1]=Math.max(last[1],part.maxY);else bands.push([part.minY,part.maxY]);
   }
-  const terrainGroups=[],pitch=TAU/32;
+  const terrainGroups=[],terrainRecipes=[],pitch=TAU/32,climate=CLIMATES.get(theme)??0;
   for(let site=0;site<32;site++){
     const angle=phase+(site+.5+(random()-.5)*.3)*pitch;
     const referenceLength=Math.min(11000+random()*10000,radius*pitch*.13),referenceWidth=3500+random()*3000;
@@ -555,9 +501,13 @@ export function createRingHabitat({radius,halfWidth,thickness,phase,broken,parts
     while(bandIndex<bands.length-1&&offset>=available[bandIndex])offset-=available[bandIndex++];
     const shiftY=bands[bandIndex][0]+offset-minY;
     for(const source of sources)source.y+=shiftY;
-    const group=meshPatch({inner,angle,minAngle,maxAngle,minY:minY+shiftY,maxY:maxY+shiftY,sources,depth,seed:`${typeof seed}:${seed}:${site}`});
-    if(group)terrainGroups.push(group);
+    const patch={inner,angle,minAngle,maxAngle,minY:minY+shiftY,maxY:maxY+shiftY,sources,depth,seed:`${typeof seed}:${seed}:${site}`};
+    if(terrainMode==='regions'){
+      if(ringHabitatPatchBurial(patch).bottomBurial>depth*2)continue;
+      terrainRecipes.push({version:RING_HABITAT_FIELD_VERSION,lengthUnit:'L',siteIndex:site,seed:patch.seed,climate,innerRadius:inner,depth,angle,minAngle,maxAngle,minY:patch.minY,maxY:patch.maxY,sources});
+    }else{
+      const group=meshPatch(patch);if(group)terrainGroups.push(group);
+    }
   }
-  const climate=CLIMATES.get(theme)??0;
-  return freeze({climate,ecology:RING_HABITAT_ECOLOGY[climate],terrainGroups});
+  return freeze(terrainMode==='regions'?{climate,ecology:RING_HABITAT_ECOLOGY[climate],terrainGroups,terrainRecipes}:{climate,ecology:RING_HABITAT_ECOLOGY[climate],terrainGroups});
 }

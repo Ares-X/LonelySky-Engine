@@ -93,7 +93,8 @@ test('cosmos resolves options once per installed medium and leaves other populat
     const [expanded,ordinary]=cosmos.children[1].children,position=expanded.children[0].geometry.attributes.position;
     assert.deepEqual(calls,[selected,other]);assert.equal(expanded.children[0].geometry.drawRange.count,16384);
     assert.equal(ordinary.children[0].geometry.drawRange.count,4096);assert.equal(cosmos.userData.stats.particles,20480);
-    assert.equal(cosmos.userData.stats.maxParticles,28672);assert.equal(cosmos.userData.stats.starBufferBytes,20480*28);
+    // Two medium owners replace two reserved 16k structure slots; two remain.
+    assert.equal(cosmos.userData.stats.maxParticles,2*16384+16384+4096);assert.equal(cosmos.userData.stats.starBufferBytes,20480*28);
     cosmos.userData.update({...frame,quality:'low'});cosmos.userData.update(frame);
     assert.deepEqual(calls,[selected,other]);assert.equal(expanded.children[0].geometry.attributes.position,position);
     assert.equal(cosmos.userData.stats.starBufferBytes,20480*28);

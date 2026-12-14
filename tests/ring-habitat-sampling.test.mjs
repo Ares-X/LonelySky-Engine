@@ -97,12 +97,13 @@ test('rock-bearing physical facets are substantially smaller than the coarse V17
 });
 
 test('small fracture displacement changes the shared physical surface, not only its normal or triangle count',()=>{
-  // Captured from the accepted V60 plateau main shape, before subdivision
-  // or micro displacement (micro-baseline-v60.json). Current vertices may
-  // move, so the reference does not read their final microgeometry positions.
+  // Frozen after the C1 source-profile correction, at the first
+  // subdivideRockSurface entry before subdivision or micro displacement.
+  // Select the largest all-bare coarse face in patches0/4 (faces1349/1251)
+  // before probing the final mesh; final microgeometry never supplies anchors.
   const anchors=[
-    {patch:0,points:[[17614.918334624683,1564.4712457117503,-3414.7779773610064],[17585.020181026943,1621.747705744845,-3394.0717845966865],[17676.919380839845,1646.0506156198103,-3406.7570287788726]]},
-    {patch:4,points:[[2074.0056258810614,-3698.0745439548064,1074.6405209752993],[2057.5836189260244,-3656.5700991137714,1080.9834546406557],[2103.3943669549585,-3653.9018802839,1123.7019282420936]]},
+    {patch:0,points:[[16895.655625859195,1564.4073987351478,-3280.634443640352],[16839.526171076857,1642.974760700775,-3246.83187094228],[16931.1070321235,1620.3777489082072,-3275.69330467904]]},
+    {patch:4,points:[[2073.9720725946236,-3698.070741655747,1074.6855176708227],[2057.552689534086,-3656.5663638075534,1081.0234942434147],[2103.3456973330276,-3653.8987138439825,1123.7654399578569]]},
   ];
   const before=new Triangle(),triangle=new Triangle(),coarseNormal=new Vector3(),origin=new Vector3(),target=new Vector3(),hit=new Vector3(),closest=new Vector3(),ray=new Ray();
   let displaced=0;
